@@ -14,6 +14,7 @@ ignore = {
 include_files = {
     'vshard/**/*.lua',
     'test/**/*_test.lua',
+    'test/luatest_helpers/upgrade.lua',
     'test/luatest_helpers/vtest.lua',
     'test/instances/*.lua',
 }
