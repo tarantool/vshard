@@ -361,7 +361,7 @@ local function bucket_count()
     return M.bucket_count_cache
 end
 
-local function bucket_space_op(name, ...)
+local function bucket_check_is_synced()
     if not M.is_master then
         local rs = M.this_replicaset
         return nil, lerror.vshard(lerror.code.NON_MASTER, M.this_replica.id,
@@ -371,12 +371,27 @@ local function bucket_space_op(name, ...)
         return nil, lerror.vshard(lerror.code.MASTER_NOT_SYNCED,
             M.this_replica.id, M.this_replicaset.id)
     end
+    return true
+end
+
+local function bucket_space_op(name, ...)
+    local ok, err = bucket_check_is_synced()
+    if not ok then
+        return nil, err
+    end
     local space = box.space._bucket
     local is_success, res = pcall(space[name], space, ...)
     if is_success then
         return res
     end
     return nil, lerror.make(res)
+end
+
+local function bucket_space_op_xc(name, tuple)
+    local bucket, err = bucket_space_op(name, tuple)
+    if not bucket then
+        error(err)
+    end
 end
 
 local function bucket_space_insert(tuple)
@@ -1582,24 +1597,22 @@ local function bucket_stat(bucket_id)
 end
 
 --
--- Create bucket range manually for initial bootstrap, tests or
--- emergency cases. Buckets id, id + 1, id + 2, ..., id + count
--- are inserted.
--- @param first_bucket_id Identifier of a first bucket in a range.
--- @param count Bucket range length to insert. By default is 1.
+-- Create count consecutive buckets starting at first_bucket_id.
+-- @param is_safe Whether to refuse each write unless the instance is a
+-- synchronized master.
 --
-local function bucket_force_create_impl(first_bucket_id, count)
+local function bucket_create_impl(first_bucket_id, count, is_safe)
     local _bucket = box.space._bucket
     local limit = consts.BUCKET_CHUNK_SIZE
     for i = first_bucket_id, first_bucket_id + count - 1 do
-        -- Buckets are protected with on_replace trigger, which
-        -- prohibits the creation of the ACTIVE buckets from nowhere,
-        -- as this is done only for bootstrap and not during the normal
-        -- work of vshard. So, as we don't want to disable the protection
-        -- of the buckets for the whole replicaset for bootstrap, a bucket's
-        -- status must go the following way: none -> RECEIVING -> ACTIVE.
-        _bucket:insert({i, BRECEIVING})
-        _bucket:replace({i, BACTIVE})
+        -- The _bucket trigger requires the transition from RECEIVING to ACTIVE.
+        if is_safe then
+            bucket_space_op_xc('insert', {i, BRECEIVING})
+            bucket_space_op_xc('replace', {i, BACTIVE})
+        else
+            _bucket:insert({i, BRECEIVING})
+            _bucket:replace({i, BACTIVE})
+        end
         limit = limit - 1
         if limit == 0 then
             box.commit()
@@ -1610,23 +1623,32 @@ local function bucket_force_create_impl(first_bucket_id, count)
     box.commit()
 end
 
-local function bucket_force_create(first_bucket_id, count)
+local function bucket_create_internal(first_bucket_id, count, is_safe)
     if type(first_bucket_id) ~= 'number' or
        (count ~= nil and (type(count) ~= 'number' or
                           math.floor(count) ~= count)) then
-        error('Usage: bucket_force_create(first_bucket_id, count)')
+        local name = is_safe and 'bucket_create' or 'bucket_force_create'
+        error(string.format('Usage: %s(first_bucket_id, count)', name))
     end
     count = count or 1
     local ok, err = pcall(box.begin)
     if not ok then
         return nil, err
     end
-    ok, err = pcall(bucket_force_create_impl, first_bucket_id, count)
+    ok, err = pcall(bucket_create_impl, first_bucket_id, count, is_safe)
     if not ok then
         box.rollback()
         return nil, err
     end
     return true
+end
+
+local function bucket_force_create(first_bucket_id, count)
+    return bucket_create_internal(first_bucket_id, count, false)
+end
+
+local function bucket_create(first_bucket_id, count)
+    return bucket_create_internal(first_bucket_id, count, true)
 end
 
 --
@@ -3690,6 +3712,7 @@ local function service_call_test_api(...)
 end
 
 service_call_api = setmetatable({
+    bucket_create = bucket_create,
     bucket_recv = bucket_recv,
     bucket_test_gc = bucket_test_gc,
     bucket_test_send = bucket_test_send,
@@ -4647,6 +4670,7 @@ return {
     --
     -- Bucket methods.
     --
+    bucket_create = storage_make_api(bucket_create),
     bucket_force_create = storage_make_api(bucket_force_create),
     bucket_force_drop = storage_make_api(bucket_force_drop),
     bucket_collect = storage_make_api(bucket_collect),
