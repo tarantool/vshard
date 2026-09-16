@@ -1311,7 +1311,9 @@ local function recovery_service_f(service, limiter)
     end
 end
 
-local function recovery_f()
+local reloadable_fiber_functions = {}
+
+function reloadable_fiber_functions.recovery_f()
     local name = 'recovery'
     local service = lservice_info.new(name)
     M.recovery_service = service
@@ -2703,7 +2705,7 @@ local function gc_bucket_service_f(service, limiter)
     end
 end
 
-local function gc_bucket_f()
+function reloadable_fiber_functions.gc_bucket_f()
     local name = 'gc'
     local service = lservice_info.new(name)
     M.gc_service = service
@@ -3274,7 +3276,7 @@ local function rebalancer_service_f(service, limiter)
     end
 end
 
-local function rebalancer_f()
+function reloadable_fiber_functions.rebalancer_f()
     local name = 'rebalancer'
     local service = lservice_info.new(name)
     M.rebalancer_service = service
@@ -3812,7 +3814,7 @@ local function master_sync_service_f(service, limiter)
     end
 end
 
-local function master_sync_f()
+function reloadable_fiber_functions.master_sync_f()
     local name = 'master_sync'
     local service = lservice_info.new(name)
     M.master_sync_service = service
@@ -3974,7 +3976,7 @@ local function instance_watch_service_f(service, limiter)
     end
 end
 
-local function instance_watch_f()
+function reloadable_fiber_functions.instance_watch_f()
     local name = 'instance_watch'
     local service = lservice_info.new(name)
     M.instance_watch_service = service
@@ -4642,8 +4644,18 @@ if not rawget(_G, MODULE_INTERNALS) then
     rawset(_G, MODULE_INTERNALS, M)
 else
     reload_evolution.upgrade(M)
+    -- Reconfiguration may start services before the regular function
+    -- assignments at module end. Publish callbacks absent from the old
+    -- module, but keep existing callbacks unchanged until the reload
+    -- succeeds.
+    for name, func in pairs(reloadable_fiber_functions) do
+        if M[name] == nil then
+            M[name] = func
+        end
+    end
     if M.current_cfg then
-        storage_cfg(M.current_cfg, M.this_replica.id or M.this_replica.uuid,
+        storage_cfg(M.current_cfg,
+                    M.this_replica.id or M.this_replica.uuid,
                     true)
     end
     M.module_version = M.module_version + 1
@@ -4653,11 +4665,9 @@ else
     util.module_unload_functions(M)
 end
 
-M.recovery_f = recovery_f
-M.rebalancer_f = rebalancer_f
-M.gc_bucket_f = gc_bucket_f
-M.instance_watch_f = instance_watch_f
-M.master_sync_f = master_sync_f
+for name, func in pairs(reloadable_fiber_functions) do
+    M[name] = func
+end
 
 M.api_call_cache = storage_api_call_unsafe
 

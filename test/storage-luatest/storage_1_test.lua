@@ -726,3 +726,26 @@ test_group.test_unknown_service = function(g)
             'vshard.storage._call does not support unknown_service')
     end)
 end
+
+test_group.test_hot_reload_registers_missing_fiber_callback = function(g)
+    vtest.storage_wait_bucket_sync(g.replica_1_a)
+    g.replica_1_a:exec(function()
+        local internal = ivshard.storage.internal
+        ilt.assert_equals(internal.master_sync_fiber, nil)
+        internal.master_sync_f = nil
+        internal.is_bucket_in_sync = false
+
+        -- Check that the callback is registered before cfg completes.
+        package.loaded['vshard.storage'] = nil
+        internal.errinj.ERRINJ_CFG = true
+        local ok, err = pcall(require, 'vshard.storage')
+        internal.errinj.ERRINJ_CFG = false
+        ilt.assert_not(ok)
+        ilt.assert_str_contains(tostring(err), 'Error injection: cfg')
+        ilt.assert_type(internal.master_sync_f, 'function')
+
+        package.loaded['vshard.storage'] = nil
+        ivshard.storage = require('vshard.storage')
+    end)
+    vtest.storage_wait_bucket_sync(g.replica_1_a)
+end
