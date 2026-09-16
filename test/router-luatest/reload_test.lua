@@ -329,3 +329,61 @@ g.test_master_search = function(g)
     test_master_search_template(g, router, auto_master_cfg)
     vtest.drop_instance(g, router)
 end
+
+-- Last commit before router API wrappers gained an options argument.
+local pre_opts_hash = 'f6ad311691a417fec11be15d674837fa0099268c'
+
+g.test_api_call_cache_reload = function(g)
+    local router = create_router_at(pre_opts_hash)
+    reload_router(router)
+    router:exec(function()
+        ilt.assert_not_equals(ivshard.router.route(1), nil)
+    end)
+    vtest.drop_instance(g, router)
+end
+
+g.test_api_call_cache_failed_reload = function(g)
+    local router = create_router_at(pre_opts_hash)
+    git_util.exec('checkout', {args = g.latest_hash .. ' -f',
+                               dir = g.vshard_copy_path})
+    router:exec(function()
+        local old = ivshard.router
+        local expected = old.bucket_id_strcrc32('abc')
+        old.internal.errinj.ERRINJ_CFG = true
+        package.loaded['vshard.router'] = nil
+        local ok, err = pcall(require, 'vshard.router')
+        old.internal.errinj.ERRINJ_CFG = false
+        ilt.assert_not(ok)
+        ilt.assert_str_contains(tostring(err), 'Error injection: cfg')
+        ilt.assert_equals(old.bucket_id_strcrc32('abc'), expected)
+    end)
+    vtest.drop_instance(g, router)
+end
+
+g.test_api_call_cache_during_reload = function(g)
+    local router = create_router_at(pre_opts_hash)
+    git_util.exec('checkout', {args = g.latest_hash .. ' -f',
+                               dir = g.vshard_copy_path})
+    -- Reconfiguration yields while waiting for the unavailable master.
+    vtest.storage_stop(g.replica_2_a)
+    local ok, err = pcall(router.exec, router, function()
+        local old = ivshard.router
+        local expected = old.bucket_id_strcrc32('abc')
+        local reload = require('fiber').new(function()
+            package.loaded['vshard.router'] = nil
+            ivshard.router = require('vshard.router')
+        end)
+        reload:set_joinable(true)
+        ilt.helpers.retrying({delay = 0.001}, function()
+            ilt.assert(old.internal.static_router.is_cfg_in_progress)
+        end)
+        local called, result = pcall(old.bucket_id_strcrc32, 'abc')
+        ilt.assert(reload:join())
+        ilt.assert(called, tostring(result))
+        ilt.assert_equals(result, expected)
+        ilt.assert_equals(ivshard.router.bucket_id_strcrc32('abc'), expected)
+    end)
+    vtest.storage_start(g.replica_2_a, global_cfg)
+    vtest.drop_instance(g, router)
+    t.assert(ok, tostring(err))
+end

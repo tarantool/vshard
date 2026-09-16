@@ -1852,10 +1852,11 @@ else
         if router.is_enabled == nil then
             router.is_enabled = true
         end
-        if router.api_call_cache == nil then
-            router.api_call_cache = router_api_call_unsafe
-        end
         router_cfg_fiber_safe(router, router.current_cfg, true)
+    end
+    -- Publish new caches and wrappers only after all routers are configured.
+    for _, router in pairs(M.routers) do
+        router.api_call_cache = router_api_call_unsafe
         setmetatable(router, router_mt)
     end
     if M.static_router then
