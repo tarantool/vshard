@@ -3748,7 +3748,11 @@ service_call_api = setmetatable({
 end})
 
 local function service_call(service_name, ...)
-    return service_call_api[service_name](...)
+    local service = service_call_api[service_name]
+    if service == nil then
+        box.error(box.error.UNSUPPORTED, 'vshard.storage._call', service_name)
+    end
+    return service(...)
 end
 
 --------------------------------------------------------------------------------
