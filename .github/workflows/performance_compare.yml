@@ -1,0 +1,101 @@
+name: performance_compare
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: performance_compare (${{ matrix.scenario }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: router-pressure
+            args: --replicasets 4 --routers 1 --generators 4
+          - scenario: storage-pressure
+            args: --replicasets 1 --routers 4 --generators 16
+    env:
+      PERF_BRANCH: ${{ github.event.pull_request.head.ref }}
+      PERF_COMMIT: ${{ github.sha }}
+      LC_ALL: C
+      TZ: UTC
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PERF_COMMIT }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Get base revision
+        id: base
+        run: |
+          # The first parent is the base branch tip used for the PR merge.
+          sha=$(git rev-parse HEAD^1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Setup Tarantool
+        uses: ./.github/actions/setup-tarantool
+        with:
+          tarantool_version: '3.9.0'
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+      - name: Prepare base benchmarks
+        run: |
+          rm -rf base/perf
+          cp -R perf base/perf
+      - name: Run benchmarks
+        env:
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          BASE_COMMIT: ${{ steps.base.outputs.sha }}
+        run: |
+          /usr/bin/tarantool --version
+          # Alternate base and PR measurements to reduce the impact of
+          # changes in GitHub-hosted runner performance over time.
+          for operation in callro_get callrw_get callrw_replace \
+                           callro_echo callrw_echo; do
+            for repetition in 1 2 3 4 5; do
+              output="perf/output/${{ matrix.scenario }}/$operation-$repetition.json"
+              echo "# Base: $operation, repetition $repetition/5"
+              (
+                cd base
+                PERF_BRANCH="$BASE_BRANCH" PERF_COMMIT="$BASE_COMMIT" \
+                  /usr/bin/tarantool perf/run.lua ${{ matrix.args }} \
+                  --operation "$operation" --output "$output"
+              )
+              echo "# PR: $operation, repetition $repetition/5"
+              /usr/bin/tarantool perf/run.lua ${{ matrix.args }} \
+                --operation "$operation" --output "$output"
+            done
+          done
+      - name: Compare results
+        run: |
+          args=()
+          for output in base/perf/output/${{ matrix.scenario }}/*.json; do
+            args+=(--base "$output")
+          done
+          for output in perf/output/${{ matrix.scenario }}/*.json; do
+            args+=(--head "$output")
+          done
+          /usr/bin/tarantool perf/tools/compare.lua "${args[@]}"
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-compare-${{ matrix.scenario }}
+          retention-days: 21
+          path: |
+            perf/output/
+            base/perf/output/
+          if-no-files-found: ignore
