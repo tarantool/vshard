@@ -1775,13 +1775,161 @@ local function wait_masters_connect(replicasets, timeout)
 end
 
 --
--- Parallel call on all masters in the cluster. Fails if couldn't be done
--- on at least one master.
+-- Keep partial replies. Without a shared deadline each worker bounds its
+-- own waits; caller cancellation must still stop and join all workers.
+--
+local function map_replicasets(replicasets, deadline, call_one,
+                               stop_on_positive)
+    deadline = deadline or fiber_clock() + consts.TIMEOUT_INFINITY
+    local workers, results = {}, {}
+    local pending = 0
+    local done = false
+    local err, err_id, wait_err
+    local cond = fiber.cond()
+    local function run(id, rs)
+        local ok, res, call_err = pcall(call_one, rs)
+        if not ok then
+            res, call_err = nil, res
+        end
+        if res ~= nil then
+            results[id] = res
+            if stop_on_positive and type(res[1]) == 'number' and res[1] > 0 then
+                done = true
+            end
+        elseif not done then
+            err, err_id = call_err or wait_err, id
+        end
+        pending = pending - 1
+        if pending == 0 or done then
+            cond:signal()
+        end
+    end
+    for id, rs in pairs(replicasets) do
+        pending = pending + 1
+        local f = fiber.new(run, id, rs)
+        f:set_joinable(true)
+        workers[id] = f
+    end
+    while pending > 0 and not done do
+        local ok
+        ok, wait_err = fiber_cond_wait(cond, deadline - fiber_clock())
+        if not ok then
+            break
+        end
+    end
+    if done or (wait_err and not lerror.is_timeout(wait_err)) then
+        for _, f in pairs(workers) do
+            pcall(f.cancel, f)
+        end
+    end
+    for id, f in pairs(workers) do
+        local ok, join_err = f:join()
+        if not ok and not done then
+            err, err_id = join_err, id
+        end
+    end
+    fiber.testcancel()
+    return results, lerror.make(err), err_id
+end
+
+local function master_call_args(args, opts, timeout)
+    if not opts.append_timeout then
+        return args
+    end
+    local res = args and table.copy(args) or {}
+    res[#res + 1] = timeout / 1.5
+    return res
+end
+
+local function masters_map_call_accidental(replicasets, func, args, opts)
+    local timeout = opts.timeout
+    local now = fiber_clock()
+    local deadline = timeout and now + timeout
+    local search_deadline = deadline or now + consts.MASTER_SEARCH_TIMEOUT
+    local function call_master(rs)
+        local master, err = rs:wait_master(search_deadline - fiber_clock())
+        if not master then
+            return nil, err
+        end
+        local rpc_deadline = deadline or fiber_clock() + master.net_timeout
+        local conn = replica_connect(master)
+        local remaining = rpc_deadline - fiber_clock()
+        remaining, err = netbox_wait_connected(conn, remaining)
+        if not remaining then
+            return nil, err
+        end
+        -- A reconnect during the wait may have started another handshake.
+        remaining, err = conn_vconnect_wait_or_close(conn, remaining)
+        if not remaining then
+            return nil, err
+        end
+        -- Reconfiguration may have moved the connection to another replica.
+        if master.conn ~= conn then
+            return nil, lerror.vshard(lerror.code.OBJECT_IS_OUTDATED)
+        end
+        if rs.master ~= master then
+            return nil, lerror.vshard(lerror.code.NON_MASTER, master.id, rs.id,
+                                     rs.master and rs.master.id)
+        end
+        if remaining <= 0 then
+            return nil, lerror.timeout()
+        end
+        local rpc_args = master_call_args(args, opts, remaining)
+        local results, call_err = replicas_map_call({master}, func, rpc_args, {
+            timeout = remaining,
+        })
+        return results and results[1], call_err
+    end
+    return map_replicasets(replicasets, deadline, call_master,
+                           opts.stop_on_positive)
+end
+
+local function masters_known_timeout(replicasets)
+    local timeout
+    for id, rs in pairs(replicasets) do
+        if rs.master then
+            timeout = math.max(timeout or 0, rs.master.net_timeout)
+        elseif rs.is_master_auto then
+            return nil, id
+        end
+    end
+    return timeout or consts.CALL_TIMEOUT_MIN
+end
+
+--
+-- Full coverage requires all masters. Accidental coverage returns received
+-- replies (possibly none), plus one RPC error and its replicaset ID, if any.
+-- A remote nil, err counts as a reply. stop_on_positive ends the wait on a
+-- positive first result. append_timeout passes the remaining budget / 1.5.
+-- An explicit timeout includes discovery. Otherwise discovery gets
+-- MASTER_SEARCH_TIMEOUT, then RPCs use the largest master timeout for full
+-- coverage or each master's own timeout for accidental coverage.
 --
 local function masters_map_call(replicasets, func, args, opts)
-    assert(opts and opts.timeout)
-    local err, err_id
+    assert(opts)
+    local coverage = opts.coverage
+    assert(coverage == nil or coverage == 'full' or coverage == 'accidental')
     local timeout = opts.timeout
+    if coverage == 'accidental' then
+        return masters_map_call_accidental(replicasets, func, args, opts)
+    end
+    local _, err, err_id
+    timeout = timeout or masters_known_timeout(replicasets)
+    if not timeout then
+        local search_deadline = fiber_clock() + consts.MASTER_SEARCH_TIMEOUT
+        _, err, err_id = map_replicasets(replicasets, nil, function(rs)
+            return rs:wait_master(search_deadline - fiber_clock())
+        end)
+        if err then
+            return nil, err, err_id
+        end
+        -- A master may have changed while we were waiting for another one.
+        timeout, err_id = masters_known_timeout(replicasets)
+        if not timeout then
+            err = lerror.vshard(lerror.code.MISSING_MASTER, err_id)
+            return nil, err, err_id
+        end
+    end
     timeout, err, err_id = wait_masters_connect(replicasets, timeout)
     if not timeout then
         return nil, err, err_id
@@ -1794,6 +1942,7 @@ local function masters_map_call(replicasets, func, args, opts)
         end
         replicas[rs_id] = master
     end
+    args = master_call_args(args, opts, timeout)
     return replicas_map_call(replicas, func, args, {timeout = timeout})
 end
 
