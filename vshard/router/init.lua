@@ -1337,7 +1337,6 @@ end
 --------------------------------------------------------------------------------
 
 local function cluster_bootstrap(router, opts)
-    local replicasets = router.replicasets
     local count, err, last_err, ok, if_not_bootstrapped
     if opts then
         if type(opts) ~= 'table' then
@@ -1352,11 +1351,22 @@ local function cluster_bootstrap(router, opts)
         if_not_bootstrapped = false
     end
 
-    for _, replicaset in pairs(replicasets) do
-        count, err = replicaset:callrw('vshard.storage.buckets_count', {}, opts)
-        if router.replicasets ~= replicasets then
-            return nil, lerror.vshard(lerror.code.OBJECT_IS_OUTDATED)
-        end
+    local replicasets = router.replicasets
+    local timeout = opts and opts.timeout
+    local coverage = if_not_bootstrapped and 'accidental' or 'full'
+    local results
+    results, last_err = lreplicaset.masters_map_call(
+        replicasets, 'vshard.storage._call', {'storage_wait_bucket_sync'},
+        {timeout = timeout, coverage = coverage, append_timeout = true,
+         stop_on_positive = if_not_bootstrapped})
+    if not results then
+        return nil, last_err
+    end
+    if router.replicasets ~= replicasets then
+        return nil, lerror.vshard(lerror.code.OBJECT_IS_OUTDATED)
+    end
+    for _, result in pairs(results) do
+        count, err = unpack(result)
         if count == nil then
             -- A later positive count takes precedence over this error.
             if if_not_bootstrapped then
@@ -1374,14 +1384,16 @@ local function cluster_bootstrap(router, opts)
     if last_err then
         return nil, last_err
     end
+    -- A master can change after the bucket count check. The new master may
+    -- still be synchronizing _bucket, which bucket_create() catches below.
     lreplicaset.calculate_etalon_balance(replicasets, router.total_bucket_count)
     local bucket_id = 1
     for id, replicaset in pairs(replicasets) do
         if replicaset.etalon_bucket_count > 0 then
             ok, err =
-                replicaset:callrw('vshard.storage.bucket_force_create',
-                                  {bucket_id, replicaset.etalon_bucket_count},
-                                  opts)
+                replicaset:callrw('vshard.storage._call',
+                                  {'bucket_create', bucket_id,
+                                   replicaset.etalon_bucket_count}, opts)
             if not ok then
                 return nil, err
             end

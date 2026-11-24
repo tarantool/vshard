@@ -7,7 +7,7 @@ local g = t.group('bootstrap')
 g.before_each(function(g)
     g.cfg = vtest.config_new({
         sharding = {
-            {replicas = {a = {master = true}}},
+            {replicas = {a = {master = true}, a2 = {}}},
             {replicas = {b = {master = true}}},
         },
         bucket_count = 2,
@@ -41,29 +41,27 @@ end
 
 local function check_reconfigured_during_count(g, populated)
     if populated then
-        g.b:exec(function()
-            ilt.assert(ivshard.storage.bucket_force_create(1))
-        end)
+        g.b:exec(function() ilt.assert(ivshard.storage.bucket_create(1)) end)
     end
     local cfg = table.deepcopy(g.cfg)
     cfg.sharding[g.b:replicaset_uuid()] = nil
     cfg.connection_outdate_delay = 60
-    g.router:exec(function(cfg, populated, removed_id)
+    g.router:exec(function(cfg, populated)
         ivtest.clear_test_cfg_options(cfg)
-        local rs = ivshard.router.routeall()[removed_id]
-        local call = rs.callrw
-        rs.callrw = function(...)
-            local count, err = call(...)
+        local rs = require('vshard.replicaset')
+        local call = rs.masters_map_call
+        rs.masters_map_call = function(...)
+            local results, err = call(...)
             ivshard.router.cfg(cfg)
-            return count, err
+            return results, err
         end
         local ok, res, err = pcall(ivshard.router.bootstrap,
                                    {if_not_bootstrapped = populated})
-        rs.callrw = call
+        rs.masters_map_call = call
         ilt.assert(ok, res)
         ilt.assert_equals(res, nil)
         ilt.assert_equals(err.code, iverror.code.OBJECT_IS_OUTDATED)
-    end, {cfg, populated, g.b:replicaset_uuid()})
+    end, {cfg, populated})
     t.assert_equals(g.a:eval('return box.space._bucket:count()'), 0)
     t.assert_equals(g.b:eval('return box.space._bucket:count()'),
                     populated and 1 or 0)
@@ -87,11 +85,8 @@ local function check_reconfigured_during_create(g, last_write)
         cfg.connection_outdate_delay = 60
         local rs = sets[last_write and last or first]
         local callrw = rs.callrw
-        rs.callrw = function(self, func, ...)
-            if func == 'vshard.storage.buckets_count' then
-                return callrw(self, func, ...)
-            end
-            local ok, err = callrw(self, func, ...)
+        rs.callrw = function(...)
+            local ok, err = callrw(...)
             ivshard.router.cfg(cfg)
             return ok, err
         end
@@ -113,4 +108,59 @@ end
 
 g.test_reconfigured_during_last_create = function(g)
     check_reconfigured_during_create(g, true)
+end
+
+g.test_bootstrap_unsynced_master = function(g)
+    -- The promoted replica must not see the bucket until replication resumes.
+    g.a2:wait_vclock_of(g.a)
+    g.a2:update_box_cfg({replication = {}})
+    g.a:exec(function() ilt.assert(ivshard.storage.bucket_create(1)) end)
+    local replicas = g.cfg.sharding[g.a:replicaset_uuid()].replicas
+    replicas[g.a:instance_uuid()].master = nil
+    replicas[g.a2:instance_uuid()].master = true
+    local isolated_cfg = table.copy(g.cfg)
+    isolated_cfg.replication = {}
+    vtest.storage_cfg(g.a2, isolated_cfg)
+    vtest.router_cfg(g.router, g.cfg)
+    t.assert_equals(g.a2:eval('return box.space._bucket:count()'), 0)
+
+    local function bootstrap()
+        return ivshard.router.bootstrap({timeout = 1})
+    end
+    local res, err = g.router:exec(bootstrap)
+    t.assert_equals(res, nil)
+    t.assert_equals(err.code, verror.code.MASTER_NOT_SYNCED)
+    t.assert_equals(g.b:eval('return box.space._bucket:count()'), 0)
+
+    vtest.storage_cfg(g.a2, g.cfg)
+    vtest.storage_cfg(g.a, g.cfg)
+    vtest.storage_wait_bucket_sync(g.a2)
+    res, err = g.router:exec(bootstrap)
+    t.assert_equals(res, nil)
+    t.assert_equals(err.code, verror.code.NON_EMPTY)
+end
+
+g.test_bootstrap_if_not_bootstrapped_with_unavailable_master = function(g)
+    g.a:exec(function() ilt.assert(ivshard.storage.bucket_create(1)) end)
+    g.router:exec(function(id)
+        local rs = ivshard.router.routeall()[id]
+        rs.wait_master = function() return nil, iverror.timeout() end
+        local res, err = ivshard.router.bootstrap({timeout = iwait_timeout})
+        ilt.assert_equals(res, nil)
+        ilt.assert(iverror.is_timeout(err))
+
+        local cancelled = false
+        rs.wait_master = function(_, timeout)
+            local ok = pcall(ifiber.sleep, timeout)
+            cancelled = not ok
+            return nil, iverror.timeout()
+        end
+        local ok, result = pcall(ivshard.router.bootstrap, {
+            if_not_bootstrapped = true, timeout = iwait_timeout,
+        })
+        rs.wait_master = nil
+        ilt.assert(ok, result)
+        ilt.assert_equals(result, true)
+        ilt.assert(cancelled)
+    end, {g.b:replicaset_uuid()})
 end
