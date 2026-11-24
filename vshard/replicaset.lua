@@ -230,6 +230,10 @@ local function conn_vconnect_check_or_close(conn)
     return ok, err
 end
 
+local function vconnect_is_ready(vconn)
+    return not vconn or (vconn.future and vconn.future:is_ready())
+end
+
 --
 -- Wait until the future object is ready. Returns remaining timeout.
 -- @retval timeout; Future boject is ready.
@@ -241,7 +245,7 @@ local function conn_vconnect_wait(conn, timeout)
     -- conn.vconnect may be nil, if connection was created on old version
     -- and the storage was reloaded to a new one. It's also nil, when
     -- all checks were already done.
-    if not vconn or (vconn.future and vconn.future:is_ready()) then
+    if vconnect_is_ready(vconn) then
         return timeout
     end
     local deadline = fiber_clock() + timeout
@@ -355,7 +359,7 @@ local function netbox_wait_connected(conn, timeout)
         end
         timeout = deadline - fiber_clock()
     until conn:is_connected()
-    return conn_vconnect_wait(conn, timeout)
+    return timeout
 end
 
 --
@@ -522,7 +526,12 @@ local function replicaset_wait_connected(replicaset, timeout)
         return nil, timeout
     end
     local conn = replica_connect(master)
-    return netbox_wait_connected(conn, timeout)
+    local err
+    timeout, err = netbox_wait_connected(conn, timeout)
+    if not timeout then
+        return nil, err
+    end
+    return conn_vconnect_wait(conn, timeout)
 end
 
 --
@@ -539,8 +548,12 @@ local function replicaset_wait_connected_all(replicaset, opts)
                 goto next_check
             end
             local conn = replica_connect(replica)
-            if not conn:is_connected() then
+            if not conn:is_connected() or
+               not vconnect_is_ready(conn.vconnect) then
                 timeout, err = netbox_wait_connected(conn, timeout)
+                if timeout then
+                    timeout, err = conn_vconnect_wait(conn, timeout)
+                end
                 if not timeout then
                     return nil, err, replica_id
                 end
