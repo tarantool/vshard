@@ -1,4 +1,5 @@
 local t = require('luatest')
+local verror = require('vshard.error')
 local vtest = require('test.luatest_helpers.vtest')
 
 local g = t.group('bootstrap')
@@ -42,4 +43,19 @@ g.test_bootstrap_reconfigured = function(g)
     end, {g.cfg, g.b:replicaset_uuid()})
     t.assert_equals(g.a:eval('return box.space._bucket:count()'), 0)
     t.assert_equals(g.b:eval('return box.space._bucket:count()'), 0)
+end
+
+g.test_bootstrap_preserves_count_error = function(g)
+    -- Fail the first count; the other replicaset is empty.
+    local first = g.router:exec(function()
+        return (next(ivshard.router.routeall()))
+    end)
+    local storage = first == g.a:replicaset_uuid() and g.a or g.b
+    storage:exec(function() ivshard.storage.disable() end)
+    local res, err = g.router:exec(function()
+        return ivshard.router.bootstrap({if_not_bootstrapped = true,
+                                        timeout = iwait_timeout})
+    end)
+    t.assert_equals(res, nil)
+    t.assert_equals(err and err.code, verror.code.STORAGE_IS_DISABLED)
 end

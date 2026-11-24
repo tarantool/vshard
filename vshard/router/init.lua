@@ -1355,10 +1355,8 @@ local function cluster_bootstrap(router, opts)
     for _, replicaset in pairs(replicasets) do
         count, err = replicaset:callrw('vshard.storage.buckets_count', {}, opts)
         if count == nil then
-            -- If the client considers a bootstrapped cluster ok,
-            -- then even one count > 0 is enough. So don't stop
-            -- attempts after a first error. Return an error only
-            -- if all replicasets responded with an error.
+            -- With if_not_bootstrapped, a positive count on any replicaset
+            -- is enough for success even if other replicasets failed.
             if if_not_bootstrapped then
                 last_err = err
             else
@@ -1372,7 +1370,7 @@ local function cluster_bootstrap(router, opts)
         end
     end
     if last_err then
-        return nil, err
+        return nil, last_err
     end
     -- A count RPC may have yielded to router.cfg().
     if router.replicasets ~= replicasets then
