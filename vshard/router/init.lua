@@ -1358,10 +1358,7 @@ local function cluster_bootstrap(router, opts)
             return nil, lerror.vshard(lerror.code.OBJECT_IS_OUTDATED)
         end
         if count == nil then
-            -- If the client considers a bootstrapped cluster ok,
-            -- then even one count > 0 is enough. So don't stop
-            -- attempts after a first error. Return an error only
-            -- if all replicasets responded with an error.
+            -- A later positive count takes precedence over this error.
             if if_not_bootstrapped then
                 last_err = err
             else
@@ -1375,7 +1372,7 @@ local function cluster_bootstrap(router, opts)
         end
     end
     if last_err then
-        return nil, err
+        return nil, last_err
     end
     lreplicaset.calculate_etalon_balance(replicasets, router.total_bucket_count)
     local bucket_id = 1

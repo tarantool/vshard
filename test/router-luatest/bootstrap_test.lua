@@ -24,6 +24,21 @@ g.after_each(function(g)
     g.cluster = nil
 end)
 
+g.test_bootstrap_preserves_count_error = function(g)
+    -- Fail the first count; the other replicaset is empty.
+    local first = g.router:exec(function()
+        return (next(ivshard.router.routeall()))
+    end)
+    local storage = first == g.a:replicaset_uuid() and g.a or g.b
+    storage:exec(function() ivshard.storage.disable() end)
+    local res, err = g.router:exec(function()
+        return ivshard.router.bootstrap({if_not_bootstrapped = true,
+                                        timeout = iwait_timeout})
+    end)
+    t.assert_equals(res, nil)
+    t.assert_equals(err and err.code, verror.code.STORAGE_IS_DISABLED)
+end
+
 local function check_reconfigured_during_count(g, populated)
     if populated then
         g.b:exec(function()
