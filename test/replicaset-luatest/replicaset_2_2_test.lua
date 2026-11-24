@@ -142,3 +142,19 @@ test_group.test_masters_map_call_reply_timeout = function()
         t.assert_equals(rs.master.net_timeout, timeout * 2)
     end
 end
+
+test_group.test_masters_map_call_missing_master = function()
+    local id, rs = next(vreplicaset.buildall(global_cfg))
+    local wait = rs.wait_connected
+    rs.wait_connected = function(self, timeout)
+        local remaining, err = wait(self, timeout)
+        self.wait_connected = nil
+        self.master = nil
+        return remaining, err
+    end
+    local res, err, err_id = vreplicaset.masters_map_call(
+        {[id] = rs}, 'get_uuid', nil, timeout_opts)
+    t.assert_equals(res, nil)
+    t.assert_equals(err.code, verror.code.MISSING_MASTER)
+    t.assert_equals(err_id, id)
+end

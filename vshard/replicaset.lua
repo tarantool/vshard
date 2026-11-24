@@ -1765,30 +1765,36 @@ local function buildall(sharding_cfg)
 end
 
 local function wait_masters_connect(replicasets, timeout)
-    local err, err_id
+    local err
     -- Start connecting to all masters in parallel.
     local deadline = fiber_clock() + timeout
     for _, replicaset in pairs(replicasets) do
         local master
         master, err = replicaset:wait_master(timeout)
         if not master then
-            err_id = replicaset.id
-            goto fail
+            return nil, err, replicaset.id
         end
         replica_connect(master)
         timeout = deadline - fiber_clock()
     end
-    -- Wait until all connections are established.
-    for _, replicaset in pairs(replicasets) do
-        timeout, err = replicaset:wait_connected(timeout)
-        if not timeout then
-            err_id = replicaset.id
-            goto fail
+    -- A wait can invalidate a master or connection checked earlier.
+    -- Finish only after a full pass without waiting.
+    local ready
+    repeat
+        ready = true
+        for _, rs in pairs(replicasets) do
+            local conn = rs.master and rs.master.conn
+            if not conn or not conn:is_connected() or
+               not vconnect_is_ready(conn.vconnect) then
+                timeout, err = rs:wait_connected(deadline - fiber_clock())
+                if not timeout then
+                    return nil, err, rs.id
+                end
+                ready = false
+            end
         end
-    end
-    do return timeout end
-    ::fail::
-    return nil, err, err_id
+    until ready
+    return timeout
 end
 
 --
