@@ -1592,9 +1592,10 @@ end
 -- @param first_bucket_id Identifier of a first bucket in a range.
 -- @param count Bucket range length to insert. By default is 1.
 --
-local function bucket_force_create_impl(first_bucket_id, count)
+local function bucket_force_create_impl(first_bucket_id, count, txn)
     local _bucket = box.space._bucket
     box.begin()
+    txn.started = true
     local limit = consts.BUCKET_CHUNK_SIZE
     for i = first_bucket_id, first_bucket_id + count - 1 do
         -- Buckets are protected with on_replace trigger, which
@@ -1608,7 +1609,9 @@ local function bucket_force_create_impl(first_bucket_id, count)
         limit = limit - 1
         if limit == 0 then
             box.commit()
+            txn.started = false
             box.begin()
+            txn.started = true
             limit = consts.BUCKET_CHUNK_SIZE
         end
     end
@@ -1622,9 +1625,12 @@ local function bucket_force_create(first_bucket_id, count)
         error('Usage: bucket_force_create(first_bucket_id, count)')
     end
     count = count or 1
-    local ok, err = pcall(bucket_force_create_impl, first_bucket_id, count)
+    local txn = {}
+    local ok, err = pcall(bucket_force_create_impl, first_bucket_id, count, txn)
     if not ok then
-        box.rollback()
+        if txn.started then
+            box.rollback()
+        end
         return nil, err
     end
     return true
