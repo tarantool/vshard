@@ -361,16 +361,9 @@ local function master_call(replicaset, func, args, opts)
     end
 end
 
---
--- Get number of buckets stored on this storage. Regardless of their state.
---
--- The idea is that all the code should use one function ref to get the bucket
--- count. But inside the function never branches. Instead, it points at one of 2
--- branch-less functions. Cached one simply returns a number which is supposed
--- to be super fast. Non-cached remembers the count and changes the global
--- function to the cached one. So on the next call it is cheap. No 'if's at all.
---
-local bucket_count
+local function bucket_count()
+    return M.bucket_count_cache
+end
 
 local function bucket_space_op(name, ...)
     if not M.is_master then
@@ -406,65 +399,40 @@ local function bucket_space_delete(key)
     return bucket_space_op('delete', key)
 end
 
-local function bucket_count_cache()
-    return M.bucket_count_cache
-end
-
-local function bucket_count_not_cache()
-    local count = box.space._bucket:count()
-    M.bucket_count_cache = count
-    bucket_count = bucket_count_cache
-    return count
-end
-
-bucket_count = bucket_count_not_cache
-
---
--- Can't expose bucket_count to the public API as is. Need this proxy-call.
--- Because the original function changes at runtime.
---
-local function bucket_count_public()
-    return bucket_count()
-end
-
---
--- Check if all buckets on the storage are writable. The idea is the same as
--- with bucket count - the value changes very rare, and is cached most of the
--- time. Only that its non-cached calculation is more expensive than with count.
---
-local bucket_are_all_rw
-
-local function bucket_are_all_rw_cache()
+local function bucket_are_all_rw()
     return M.bucket_are_all_rw_cache
 end
 
-local function bucket_are_all_rw_not_cache()
+local function bucket_check_all_rw()
     local index_has = util.index_has
     local status_index = box.space._bucket.index.status
     local status = consts.BUCKET
-    local res = not index_has(status_index, status.SENDING) and
-       not index_has(status_index, status.SENT) and
-       not index_has(status_index, status.RECEIVING) and
-       not index_has(status_index, status.GARBAGE) and
-       not index_has(status_index, status.READONLY)
-
-    M.bucket_are_all_rw_cache = res
-    bucket_are_all_rw = bucket_are_all_rw_cache
-    return res
+    return not index_has(status_index, status.SENDING) and
+        not index_has(status_index, status.SENT) and
+        not index_has(status_index, status.RECEIVING) and
+        not index_has(status_index, status.GARBAGE) and
+        not index_has(status_index, status.READONLY)
 end
 
-bucket_are_all_rw = bucket_are_all_rw_not_cache
-
-local function bucket_are_all_rw_public()
-    return bucket_are_all_rw()
+-- Old callers retain the same M across reload. A missing cache entry
+-- must therefore be recomputed even when read by an old getter.
+local function storage_index(self, key)
+    local value
+    if key == 'bucket_count_cache' then
+        value = box.space._bucket:count()
+    elseif key == 'bucket_are_all_rw_cache' then
+        value = bucket_check_all_rw()
+    else
+        return nil
+    end
+    rawset(self, key, value)
+    return value
 end
 
 --
 -- Trigger for on replace into _bucket to update its generation.
 --
 local function bucket_generation_increment()
-    bucket_count = bucket_count_not_cache
-    bucket_are_all_rw = bucket_are_all_rw_not_cache
     M.bucket_count_cache = nil
     M.bucket_are_all_rw_cache = nil
     M.bucket_generation = M.bucket_generation + 1
@@ -4634,6 +4602,7 @@ end
 --
 
 if not rawget(_G, MODULE_INTERNALS) then
+    setmetatable(M, {__index = storage_index})
     rawset(_G, MODULE_INTERNALS, M)
 else
     reload_evolution.upgrade(M)
@@ -4641,6 +4610,7 @@ else
         storage_cfg(M.current_cfg, M.this_replica.id or M.this_replica.uuid,
                     true)
     end
+    setmetatable(M, {__index = storage_index})
     M.module_version = M.module_version + 1
     -- Background fibers could sleep waiting for bucket changes.
     -- Let them know it is time to reload.
@@ -4665,7 +4635,7 @@ M.rebalancer_build_routes = rebalancer_build_routes
 M.rebalancer_calculate_metrics = rebalancer_calculate_metrics
 M.bucket_state_edges = bucket_state_edges
 
-M.bucket_are_all_rw = bucket_are_all_rw_public
+M.bucket_are_all_rw = bucket_are_all_rw
 M.bucket_generation_wait = bucket_generation_wait
 M.bucket_get_moved = bucket_get_moved
 lregistry.storage = M
@@ -4696,7 +4666,7 @@ return {
     _bucket_delete_garbage = bucket_delete_garbage,
     _bucket_space_op = bucket_space_op,
     buckets_info = storage_make_api(storage_buckets_info),
-    buckets_count = storage_make_api(bucket_count_public),
+    buckets_count = storage_make_api(bucket_count),
     buckets_discovery = storage_make_api(buckets_discovery),
     --
     -- Garbage collector.
