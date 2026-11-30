@@ -1337,7 +1337,7 @@ end
 --------------------------------------------------------------------------------
 
 local function cluster_bootstrap(router, opts)
-    local replicasets = {}
+    local replicasets = router.replicasets
     local count, err, last_err, ok, if_not_bootstrapped
     if opts then
         if type(opts) ~= 'table' then
@@ -1352,8 +1352,7 @@ local function cluster_bootstrap(router, opts)
         if_not_bootstrapped = false
     end
 
-    for _, replicaset in pairs(router.replicasets) do
-        table.insert(replicasets, replicaset)
+    for _, replicaset in pairs(replicasets) do
         count, err = replicaset:callrw('vshard.storage.buckets_count', {}, opts)
         if count == nil then
             -- If the client considers a bootstrapped cluster ok,
@@ -1375,10 +1374,13 @@ local function cluster_bootstrap(router, opts)
     if last_err then
         return nil, err
     end
-    lreplicaset.calculate_etalon_balance(router.replicasets,
-                                         router.total_bucket_count)
+    -- A count RPC may have yielded to router.cfg().
+    if router.replicasets ~= replicasets then
+        return nil, lerror.vshard(lerror.code.OBJECT_IS_OUTDATED)
+    end
+    lreplicaset.calculate_etalon_balance(replicasets, router.total_bucket_count)
     local bucket_id = 1
-    for id, replicaset in pairs(router.replicasets) do
+    for id, replicaset in pairs(replicasets) do
         if replicaset.etalon_bucket_count > 0 then
             ok, err =
                 replicaset:callrw('vshard.storage.bucket_force_create',
