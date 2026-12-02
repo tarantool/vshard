@@ -1001,11 +1001,13 @@ local function recovery_bucket_stat(bid)
     }
 end
 
+local bucket_recovery_checkers = {}
+
 --
 -- Check if a local bucket which is SENDING has actually finished the transfer
 -- and can be made SENT.
 --
-local function recovery_local_bucket_is_sent(local_bucket, remote_bucket)
+bucket_recovery_checkers[BSENT] = function(local_bucket, remote_bucket)
     if local_bucket.status ~= BSENDING then
         return false
     end
@@ -1020,7 +1022,7 @@ end
 -- apparently wasn't fully received before the transfer failed. Other buckets
 -- can't turn to GARBAGE straight away because might have at least RO refs.
 --
-local function recovery_local_bucket_is_garbage(local_bucket, remote_bucket)
+bucket_recovery_checkers[BGARBAGE] = function(local_bucket, remote_bucket)
     if local_bucket.status ~= BRECEIVING then
         return false
     end
@@ -1041,7 +1043,7 @@ end
 --
 -- Check if a local bucket can become active.
 --
-local function recovery_local_bucket_is_active(local_bucket, remote_bucket)
+bucket_recovery_checkers[BACTIVE] = function(local_bucket, remote_bucket)
     if M.rebalancer_transfering_buckets[local_bucket.id] then
         return false
     end
@@ -1051,12 +1053,6 @@ local function recovery_local_bucket_is_active(local_bucket, remote_bucket)
     local status = remote_bucket.status
     return status == BSENT or status == BGARBAGE
 end
-
-local bucket_recovery_checkers = {
-    [BSENT] = recovery_local_bucket_is_sent,
-    [BGARBAGE] = recovery_local_bucket_is_garbage,
-    [BACTIVE] = recovery_local_bucket_is_active,
-}
 
 local function recovery_cluster_bucket_stat(bucket_id, destination)
     local replicasets = {}
