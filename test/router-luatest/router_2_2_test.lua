@@ -171,6 +171,18 @@ local function test_return_raw_template(g, mode)
                     'error value')
 
     --
+    -- Raw values stay packed, but the error is decoded for lerror.make().
+    --
+    res = router:exec(function(mode)
+        return add_details(ivshard.router[mode](1, 'box_error', {1, 2, 3},
+                           {timeout = iwait_timeout, return_raw = true}))
+    end, {mode})
+    t.assert(not res.val, 'no value')
+    t.assert_equals(res.err_type, 'table', 'raw error type')
+    t.assert_covers(res.err, {type = 'ClientError', code = box.error.PROC_LUA},
+                    'raw error value')
+
+    --
     -- Route error.
     --
     res = router:exec(function(mode)
@@ -204,6 +216,43 @@ g.test_return_raw = function(g)
     test_return_raw_template(g, 'callro')
     g.router:exec(function()
         _G.add_details = nil
+    end)
+end
+
+--
+-- A raw response can have a nil status: vshard.storage.call() returns one when
+-- bucket_ref() fails. In msgpack a nil in an array is packed as null and comes
+-- back as box.NULL, which is truthy. If it wasn't turned back into nil, the
+-- error would be taken for a success and returned as a value.
+--
+g.test_return_raw_nil_status = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+
+    g.router:exec(function()
+        local msgpack = require('msgpack')
+        local replicaset = ivshard.router.internal.static_router.replicasets[
+            ivshard.router.route(1).id]
+        ilt.assert_not_equals(replicaset, nil, 'replicaset is found')
+        -- 'callro' is inherited from the metatable, so it is stubbed and
+        -- restored with rawset to keep the instance clean.
+        local old_callro = rawget(replicaset, 'callro')
+        replicaset.callro = function()
+            return msgpack.object({box.NULL, box.error.new(
+                box.error.PROC_LUA, 'raw nil status')})
+        end
+
+        local ok, val, err = pcall(function()
+            return ivshard.router.callro(1, 'echo', {1},
+                                         {timeout = iwait_timeout,
+                                          return_raw = true})
+        end)
+        rawset(replicaset, 'callro', old_callro)
+
+        ilt.assert(ok, 'call did not throw')
+        ilt.assert_equals(val, nil, 'no value')
+        ilt.assert_not_equals(err, nil, 'error is not nil')
+        ilt.assert_equals(type(err), 'table', 'error is decoded')
+        ilt.assert_equals(err.code, box.error.PROC_LUA, 'error code')
     end)
 end
 
@@ -1024,14 +1073,22 @@ end
 
 --
 -- gh-548: `TRANSFER_IS_IN_PROGRESS` error should be retryable.
+-- gh-682: the same works with `return_raw`, where the error comes packed and
+-- has to be decoded for the retry to see its code.
 --
-g.test_retryable_transfer_in_progress = function(g)
+local function test_retryable_transfer_in_progress_template(g, return_raw)
+    t.run_only_if(not return_raw or vutil.feature.netbox_return_raw)
+
+    vtest.storage_wait_bucket_sync(g.replica_1_a)
+    vtest.storage_wait_bucket_sync(g.replica_2_a)
+
     -- Resolve bucket on router.
     local bid = g.replica_2_a:exec(function()
        return _G.get_first_bucket()
     end)
     g.router:exec(function(bid, uuid)
-        local rs = ivshard.router.route(bid)
+        local rs, err = ivshard.router.route(bid)
+        ilt.assert_equals(err, nil)
         ilt.assert_equals(rs.uuid, uuid)
     end, {bid, g.replica_2_a:replicaset_uuid()})
 
@@ -1053,13 +1110,14 @@ g.test_retryable_transfer_in_progress = function(g)
     end, {bid, g.replica_1_a:replicaset_uuid()})
 
     -- Make rw request on router.
-    g.router:exec(function(bid)
+    g.router:exec(function(bid, return_raw)
         rawset(_G, 'callrw_fiber', ifiber.create(function()
             return ivshard.router.callrw(
-                bid, 'echo', {123}, {timeout = iwait_timeout})
+                bid, 'echo', {123}, {timeout = iwait_timeout,
+                                     return_raw = return_raw})
         end))
         _G.callrw_fiber:set_joinable(true)
-    end, {bid})
+    end, {bid, return_raw})
 
     -- End bucket send.
     g.replica_1_a:exec(function()
@@ -1073,21 +1131,44 @@ g.test_retryable_transfer_in_progress = function(g)
     end)
 
     -- Request should end successfully.
-    g.router:exec(function()
+    g.router:exec(function(return_raw)
+        local msgpack = require('msgpack')
         local ok, res, err = _G.callrw_fiber:join()
         ilt.assert(ok)
-        ilt.assert_equals(err, nil)
-        ilt.assert_equals(res, 123)
+        ilt.assert_equals(err, nil, 'no error')
+        if return_raw then
+            ilt.assert(msgpack.is_object(res), 'result is raw')
+            ilt.assert_equals(res[1], 123, 'retried and got the value')
+        else
+            ilt.assert_equals(res, 123, 'retried and got the value')
+        end
         _G.callrw_fiber = nil
-    end)
+    end, {return_raw})
 
-    -- Return the bucket back.
+    -- Return the bucket back and restore the router's route cache.
     g.replica_1_a:exec(function(bid, uuid)
         local _, err = ivshard.storage.bucket_send(
             bid, uuid, {timeout = iwait_timeout})
         ilt.assert_equals(err, nil)
         _G.bucket_gc_wait()
     end, {bid, g.replica_2_a:replicaset_uuid()})
+    g.router:exec(function(bid, uuid)
+        ivshard.router._bucket_reset(bid)
+        ilt.helpers.retrying({timeout = iwait_timeout}, function()
+            ivshard.router.discovery_wakeup()
+            local rs, err = ivshard.router.route(bid)
+            ilt.assert_equals(err, nil)
+            ilt.assert_equals(rs.uuid, uuid)
+        end)
+    end, {bid, g.replica_2_a:replicaset_uuid()})
+end
+
+g.test_retryable_transfer_in_progress = function(g)
+    test_retryable_transfer_in_progress_template(g, false)
+end
+
+g.test_retryable_transfer_in_progress_raw = function(g)
+    test_retryable_transfer_in_progress_template(g, true)
 end
 
 --
