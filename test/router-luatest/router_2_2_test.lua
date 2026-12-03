@@ -224,15 +224,105 @@ g.test_return_raw = function(g)
 end
 
 --
+-- gh-592: the synchronous call cut the storage.call() status flag out of the
+-- raw response, but the asynchronous one did not, and returned decoded values.
+--
+g.test_return_raw_async = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+
+    for _, name in ipairs({'callrw', 'callro'}) do
+        g.router:exec(function(call_name)
+            local msgpack = require('msgpack')
+            local call = ivshard.router[call_name]
+
+            local values = call(1, 'echo', {1, 2, 3},
+                {timeout = iwait_timeout, return_raw = true, is_async = true}):
+                wait_result()
+            ilt.assert(msgpack.is_object(values), 'values are raw')
+            ilt.assert_equals({values[1], values[2], values[3]}, {1, 2, 3},
+                              'raw values are intact')
+
+            local empty = call(1, 'echo', {},
+                {timeout = iwait_timeout, return_raw = true, is_async = true}):
+                wait_result()
+            ilt.assert(msgpack.is_object(empty), 'empty result is raw')
+            ilt.assert_equals(empty:decode(), {}, 'no values')
+
+            local _, err = call(1, 'box_error', {},
+                {timeout = iwait_timeout, return_raw = true, is_async = true}):
+                wait_result()
+            ilt.assert_equals(type(err), 'table', 'error is decoded')
+            ilt.assert_equals(err.code, box.error.PROC_LUA, 'error is intact')
+        end, {name})
+    end
+
+    --
+    -- The result stays packed however it is obtained, also on repeat.
+    --
+    g.router:exec(function()
+        local msgpack = require('msgpack')
+        local opts = {timeout = iwait_timeout, return_raw = true,
+                      is_async = true}
+        local future = ivshard.router.callro(1, 'echo', {1, 2, 3}, opts)
+        ilt.assert(msgpack.is_object(future:wait_result()), 'wait_result')
+        ilt.assert(msgpack.is_object(future:result()), 'result after wait')
+        ilt.assert(msgpack.is_object(future:result()), 'result again')
+
+        local through_pairs = ivshard.router.callro(1, 'echo', {1, 2, 3},
+                                                    opts)
+        local found = false
+        for _, value in through_pairs:pairs(iwait_timeout) do
+            ilt.assert(msgpack.is_object(value), 'pairs')
+            -- The status flag must be cut out: values start at [1].
+            ilt.assert_equals({value[1], value[2], value[3]}, {1, 2, 3},
+                              'pairs raw values')
+            ilt.assert_equals(value[4], nil, 'pairs has no status')
+            found = true
+        end
+        ilt.assert(found, 'pairs returned the result')
+    end)
+
+    --
+    -- An error through pairs() in the raw mode.
+    --
+    g.router:exec(function()
+        local f = ivshard.router.callro(1, 'box_error', {},
+            {timeout = iwait_timeout, return_raw = true, is_async = true})
+        local found = false
+        for _, value in f:pairs(iwait_timeout) do
+            ilt.assert_equals(value[1], nil, 'no status')
+            ilt.assert_equals(type(value[2]), 'table', 'error is decoded')
+            ilt.assert_equals(value[2].code, box.error.PROC_LUA,
+                              'error code')
+            found = true
+        end
+        ilt.assert(found, 'pairs returned the error')
+    end)
+
+    --
+    -- Without 'return_raw' the result is a plain table.
+    --
+    for _, name in ipairs({'callrw', 'callro'}) do
+        g.router:exec(function(call_name)
+            local msgpack = require('msgpack')
+            local res = ivshard.router[call_name](1, 'echo', {1, 2, 3},
+                {timeout = iwait_timeout, is_async = true}):wait_result()
+            ilt.assert(not msgpack.is_object(res), 'result is decoded')
+            ilt.assert_equals(res[1], 1, 'decoded value')
+        end, {name})
+    end
+end
+
+--
 -- A raw response can have a nil status: vshard.storage.call() returns one when
 -- bucket_ref() fails. In msgpack a nil in an array is packed as null and comes
 -- back as box.NULL, which is truthy. If it wasn't turned back into nil, the
 -- error would be taken for a success and returned as a value.
 --
-g.test_return_raw_nil_status = function(g)
+local function test_return_raw_nil_status_template(g, is_async)
     t.run_only_if(vutil.feature.netbox_return_raw)
 
-    g.router:exec(function()
+    g.router:exec(function(is_async)
         local msgpack = require('msgpack')
         local replicaset = ivshard.router.internal.static_router.replicasets[
             ivshard.router.route(1).id]
@@ -240,15 +330,27 @@ g.test_return_raw_nil_status = function(g)
         -- 'callro' is inherited from the metatable, so it is stubbed and
         -- restored with rawset to keep the instance clean.
         local old_callro = rawget(replicaset, 'callro')
-        replicaset.callro = function()
+        local function response()
             return msgpack.object({box.NULL, box.error.new(
                 box.error.PROC_LUA, 'raw nil status')})
         end
+        replicaset.callro = is_async and function()
+            return {
+                wait_result = response,
+                result = function() return nil end,
+                is_ready = function() return true end,
+                discard = function() end,
+            }
+        end or response
 
         local ok, val, err = pcall(function()
+            if is_async then
+                return ivshard.router.callro(1, 'echo', {1},
+                    {timeout = iwait_timeout, return_raw = true,
+                     is_async = true}):wait_result()
+            end
             return ivshard.router.callro(1, 'echo', {1},
-                                         {timeout = iwait_timeout,
-                                          return_raw = true})
+                {timeout = iwait_timeout, return_raw = true})
         end)
         rawset(replicaset, 'callro', old_callro)
 
@@ -257,7 +359,15 @@ g.test_return_raw_nil_status = function(g)
         ilt.assert_not_equals(err, nil, 'error is not nil')
         ilt.assert_equals(type(err), 'table', 'error is decoded')
         ilt.assert_equals(err.code, box.error.PROC_LUA, 'error code')
-    end)
+    end, {is_async})
+end
+
+g.test_return_raw_nil_status = function(g)
+    test_return_raw_nil_status_template(g, false)
+end
+
+g.test_return_raw_nil_status_async = function(g)
+    test_return_raw_nil_status_template(g, true)
 end
 
 g.test_group_buckets = function(g)
