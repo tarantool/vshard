@@ -149,13 +149,17 @@ local function test_return_raw_template(g, mode)
     t.assert(not res.err, 'no error')
 
     --
-    -- Empty result set.
+    -- Empty result set. An empty object is returned, like netbox does.
     --
     res = router:exec(function(mode)
-        return add_details(ivshard.router[mode](1, 'echo', {},
-                           {timeout = iwait_timeout, return_raw = true}))
+        local val, err = ivshard.router[mode](1, 'echo', {},
+                           {timeout = iwait_timeout, return_raw = true})
+        local res = add_details(val, err)
+        res.decoded = val:decode()
+        return res
     end, {mode})
-    t.assert(not res.val, 'no value')
+    t.assert_equals(res.val_type, 'userdata', 'empty result is raw')
+    t.assert_equals(res.decoded, {}, 'no values')
     t.assert(not res.err, 'no error')
 
     --

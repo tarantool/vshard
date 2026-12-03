@@ -655,11 +655,9 @@ local function router_call_impl(router, bucket_id, mode, prefer_replica,
                 -- It decodes as a truthy box.NULL, so only true means success.
                 storage_call_status = it:decode() == true
                 if storage_call_status then
-                    -- When no values, nil is not packed into msgpack object.
+                    -- An empty result is still a packed empty array, not nil.
                     -- Same as in raw netbox.
-                    if count > 1 then
-                        call_status = it:take_array(count - 1)
-                    end
+                    call_status = it:take_array(count - 1)
                 else
                     -- The error is packed as well. Unpack it for
                     -- lerror.make(): the retry below needs err.code.
