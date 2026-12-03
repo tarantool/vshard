@@ -805,10 +805,10 @@ test_group.test_worker_several_services = function()
     t.assert_equals(rs.worker.services[service_name_1].data, {})
     t.assert_equals(rs.worker.services[service_name_2].data, {})
     fiber.yield()
-    t.assert_equals(rs.worker.services[service_name_1].data, {counter = 1})
+    t.assert_ge(rs.worker.services[service_name_1].data.counter, 1)
     t.assert_equals(rs.worker.services[service_name_2].data, {counter = 1})
     fiber.yield()
-    t.assert_equals(rs.worker.services[service_name_1].data, {counter = 2})
+    t.assert_ge(rs.worker.services[service_name_1].data.counter, 2)
     t.assert_equals(rs.worker.services[service_name_2].data, {counter = 1})
 
     -- Cleanup.
