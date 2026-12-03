@@ -1108,13 +1108,27 @@ local function rebind_replicasets(replicasets, old_replicasets)
                 replica.net_sequential_ok = old_replica.net_sequential_ok
                 replica.net_sequential_fail = old_replica.net_sequential_fail
 
-                if replica.fetch_schema == old_replica.fetch_schema then
-                    local conn = old_replica.conn
+                local conn = old_replica.conn
+                -- Older connections may lack the references needed to
+                -- replace their triggers. Leave those connections to detach.
+                if replica.fetch_schema == old_replica.fetch_schema and
+                   (not conn or
+                    (conn.on_connect_ref and conn.on_disconnect_ref)) then
                     old_replica.conn = nil
                     replica.conn = conn
                     replica.activity_ts = old_replica.activity_ts
                     if conn then
                         conn.replica = replica
+                        if conn.on_connect_ref ~= netbox_on_connect then
+                            conn:on_connect(netbox_on_connect,
+                                            conn.on_connect_ref)
+                            conn.on_connect_ref = netbox_on_connect
+                        end
+                        if conn.on_disconnect_ref ~= netbox_on_disconnect then
+                            conn:on_disconnect(netbox_on_disconnect,
+                                               conn.on_disconnect_ref)
+                            conn.on_disconnect_ref = netbox_on_disconnect
+                        end
                     end
                 end
             end

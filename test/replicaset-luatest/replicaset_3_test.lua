@@ -691,6 +691,31 @@ test_group.test_rebinding_fetch_schema = function()
 
 end
 
+test_group.test_rebind_replaces_conn_triggers = function()
+    local old = vreplicaset.buildall(global_cfg)
+    local id, rs = next(old)
+    rs:wait_connected(vtest.wait_timeout)
+    local conn = rs.master.conn
+    local on_connect = conn.on_connect_ref
+    local on_disconnect = conn.on_disconnect_ref
+    local connect_triggers = table.copy(conn:on_connect())
+    local disconnect_triggers = table.copy(conn:on_disconnect())
+
+    -- Stand in for callbacks registered by a previous module version.
+    local function old_trigger() end
+    conn:on_connect(old_trigger, on_connect)
+    conn:on_disconnect(old_trigger, on_disconnect)
+    conn.on_connect_ref, conn.on_disconnect_ref = old_trigger, old_trigger
+
+    local new = vreplicaset.buildall(global_cfg)
+    vreplicaset.rebind_replicasets(new, old)
+    t.assert_is(new[id].master.conn, conn)
+    t.assert_is(conn.on_connect_ref, on_connect)
+    t.assert_is(conn.on_disconnect_ref, on_disconnect)
+    t.assert_equals(conn:on_connect(), connect_triggers)
+    t.assert_equals(conn:on_disconnect(), disconnect_triggers)
+end
+
 local function worker_register_service(service_name, func)
     vreplicaset._worker_service_to_func[service_name] = func
 end
