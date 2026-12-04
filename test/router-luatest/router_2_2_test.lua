@@ -79,6 +79,44 @@ g.test_basic = function(g)
     t.assert_equals(res, 1, 'good result')
 end
 
+g.test_balanced_calls_use_independent_cursors = function(g)
+    local bid = vtest.storage_first_bucket(g.replica_1_a)
+    local master_uuid = g.replica_1_a:instance_uuid()
+    local replica_uuid = g.replica_1_b:instance_uuid()
+    local rs_uuid = g.replica_1_a:replicaset_uuid()
+    local stats = g.router:exec(function(bid, rs_uuid)
+        local router = ivshard.router.internal.static_router
+        local rs = router.replicasets[rs_uuid]
+        -- A successful balanced call can skip unavailable replicas. Exact
+        -- distribution checks require every replica to be usable first.
+        ilt.helpers.retrying({timeout = iwait_timeout}, function()
+            _G.failover_wakeup()
+            for _, r in ipairs(rs.priority_list) do
+                ilt.assert(r:is_connected(), 'replica is connected')
+                ilt.assert_not_equals(r.health_status, ivconst.STATUS.RED)
+            end
+        end)
+
+        local stats = {callbro = {}, callbre = {}}
+        for _ = 1, 4 do
+            for _, name in ipairs({'callbro', 'callbre'}) do
+                local uuid, err = ivshard.router[name](
+                    bid, 'get_uuid', {}, {timeout = iwait_timeout})
+                ilt.assert_equals(err, nil)
+                stats[name][uuid] = (stats[name][uuid] or 0) + 1
+            end
+        end
+        return stats
+    end, {bid, rs_uuid})
+    t.assert_equals(stats.callbro, {
+        [master_uuid] = 2,
+        [replica_uuid] = 2,
+    })
+    t.assert_equals(stats.callbre, {
+        [replica_uuid] = 4,
+    })
+end
+
 g.test_msgpack_args = function(g)
     t.run_only_if(vutil.feature.msgpack_object)
     --

@@ -167,6 +167,62 @@ local function router_test_callbro(g, bid, skip_uuids)
     end, {bid, skip_uuids})
 end
 
+g.test_balanced_calls_use_independent_cursors = function(g)
+    local bid = vtest.storage_first_bucket(g.replica_1_a)
+    local master_uuid = g.replica_1_a:instance_uuid()
+    local replica1_uuid = g.replica_1_b:instance_uuid()
+    local replica2_uuid = g.replica_1_c:instance_uuid()
+    local rs_uuid = g.replica_1_a:replicaset_uuid()
+    local res = g.router:exec(function(bid, rs_uuid)
+        local router = ivshard.router.internal.static_router
+        local rs = router.replicasets[rs_uuid]
+        -- A successful balanced call can skip unavailable replicas. Exact
+        -- distribution checks require every replica to be usable first.
+        ilt.helpers.retrying({timeout = iwait_timeout}, function()
+            _G.failover_wakeup()
+            for _, r in ipairs(rs.priority_list) do
+                ilt.assert(r:is_connected(), 'replica is connected')
+                ilt.assert_not_equals(r.health_status, ivconst.STATUS.RED)
+            end
+        end)
+
+        local function call(stats, name)
+            local uuid, err = ivshard.router[name](
+                bid, 'get_uuid', {}, {timeout = iwait_timeout})
+            ilt.assert_equals(err, nil)
+            stats[name][uuid] = (stats[name][uuid] or 0) + 1
+        end
+        local even = {callbro = {}, callbre = {}}
+        for _ = 1, 6 do
+            call(even, 'callbro')
+            call(even, 'callbre')
+        end
+
+        local uneven = {callbro = {}, callbre = {}}
+        for _, callbre_count in ipairs({0, 2, 0, 1, 3, 0}) do
+            for _ = 1, callbre_count do
+                call(uneven, 'callbre')
+            end
+            call(uneven, 'callbro')
+        end
+        return {even = even, uneven = uneven}
+    end, {bid, rs_uuid})
+
+    local expected_callbro = {
+        [master_uuid] = 2,
+        [replica1_uuid] = 2,
+        [replica2_uuid] = 2,
+    }
+    local expected_callbre = {
+        [replica1_uuid] = 3,
+        [replica2_uuid] = 3,
+    }
+    t.assert_equals(res.even.callbro, expected_callbro)
+    t.assert_equals(res.even.callbre, expected_callbre)
+    t.assert_equals(res.uneven.callbro, expected_callbro)
+    t.assert_equals(res.uneven.callbre, expected_callbre)
+end
+
 local function failover_health_check_missing_upstream(g)
     router_wait_prioritized(g, g.replica_1_c)
     -- Reconfigure box.cfg.replication.
