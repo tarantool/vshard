@@ -1,0 +1,14 @@
+--- a/perf/tools/aggregate.lua
++++ b/perf/tools/aggregate.lua
+@@ -59,6 +59,11 @@
+ local REPORTED_FIELDS = {
+     'cpu_time',
+     'items_per_second',
++    'latency_min_us',
++    'latency_max_us',
++    'latency_p50_us',
++    'latency_p75_us',
++    'latency_p99_us',
+     'iterations',
+     'real_time',
+ }
