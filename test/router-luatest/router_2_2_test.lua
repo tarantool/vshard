@@ -314,6 +314,61 @@ g.test_return_raw_async = function(g)
 end
 
 --
+-- A terminal error comes from the iterator as box.NULL, err.
+-- box.NULL == nil, so it looks like the end of iteration.
+-- The push before it was then taken for the final reply.
+-- With 'return_raw' it was decoded as a packed response.
+--
+g.test_return_raw_async_discard = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+
+    g.router:exec(function()
+        local msgpack = require('msgpack')
+        local replicaset = ivshard.router.internal.static_router.replicasets[
+            ivshard.router.route(1).id]
+        -- 'callro' is inherited from the metatable, so it is stubbed and
+        -- restored with rawset to keep the instance clean.
+        local old_callro = rawget(replicaset, 'callro')
+        -- The native iterator returns each reply under a key, and gets
+        -- that key back on the next call: a push, then the terminal
+        -- error as box.NULL, err, then the real end as nil, nil. The
+        -- error must not be mistaken for the end.
+        local push = msgpack.object({a = 1})
+        local err = box.error.new(box.error.PROC_LUA,
+                                  'Response is discarded')
+        local function next_f(_, i)
+            if rawequal(i, nil) then
+                return 1, push
+            end
+            if rawequal(i, 1) then
+                return box.NULL, err
+            end
+            return nil, nil
+        end
+        replicaset.callro = function()
+            return {
+                pairs = function() return next_f end,
+                is_ready = function() return true end,
+            }
+        end
+
+        local values = {}
+        for _, value in ivshard.router.callro(1, 'echo', {1},
+                {timeout = iwait_timeout, return_raw = true,
+                 is_async = true}):pairs(iwait_timeout) do
+            table.insert(values, value)
+        end
+        rawset(replicaset, 'callro', old_callro)
+
+        ilt.assert_equals(#values, 2, 'push and error are delivered')
+        ilt.assert(msgpack.is_object(values[1]), 'push stays packed')
+        ilt.assert_equals(values[1]:decode(), {a = 1}, 'push is intact')
+        ilt.assert_equals(type(values[2]), 'table', 'error is decoded')
+        ilt.assert_equals(values[2].code, box.error.PROC_LUA, 'error code')
+    end)
+end
+
+--
 -- A raw response can have a nil status: vshard.storage.call() returns one when
 -- bucket_ref() fails. In msgpack a nil in an array is packed as null and comes
 -- back as box.NULL, which is truthy. If it wasn't turned back into nil, the

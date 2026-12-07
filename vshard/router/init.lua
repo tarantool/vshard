@@ -571,7 +571,10 @@ local function vshard_future_iter_next(iter, i)
         return nil, nil
     end
     -- Will not block because the request is already finished.
-    if base_next(base, i) == nil then
+    -- A terminal error is reported as box.NULL, err, and box.NULL == nil.
+    -- So only the pair nil, nil marks the real end of iteration.
+    local next_i, next_res = base_next(base, i)
+    if next_i == nil and next_res == nil then
         res, err = vshard_future_wrap_result(res, base_req._do_return_raw)
         if res ~= nil then
             return i, res
