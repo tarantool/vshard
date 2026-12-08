@@ -149,13 +149,17 @@ local function test_return_raw_template(g, mode)
     t.assert(not res.err, 'no error')
 
     --
-    -- Empty result set.
+    -- Empty result set. An empty object is returned, like netbox does.
     --
     res = router:exec(function(mode)
-        return add_details(ivshard.router[mode](1, 'echo', {},
-                           {timeout = iwait_timeout, return_raw = true}))
+        local val, err = ivshard.router[mode](1, 'echo', {},
+                           {timeout = iwait_timeout, return_raw = true})
+        local res = add_details(val, err)
+        res.decoded = val:decode()
+        return res
     end, {mode})
-    t.assert(not res.val, 'no value')
+    t.assert_equals(res.val_type, 'userdata', 'empty result is raw')
+    t.assert_equals(res.decoded, {}, 'no values')
     t.assert(not res.err, 'no error')
 
     --
@@ -169,6 +173,18 @@ local function test_return_raw_template(g, mode)
     t.assert_equals(res.err_type, 'table', 'error type')
     t.assert_covers(res.err, {type = 'ClientError', code = box.error.PROC_LUA},
                     'error value')
+
+    --
+    -- Raw values stay packed, but the error is decoded for lerror.make().
+    --
+    res = router:exec(function(mode)
+        return add_details(ivshard.router[mode](1, 'box_error', {1, 2, 3},
+                           {timeout = iwait_timeout, return_raw = true}))
+    end, {mode})
+    t.assert(not res.val, 'no value')
+    t.assert_equals(res.err_type, 'table', 'raw error type')
+    t.assert_covers(res.err, {type = 'ClientError', code = box.error.PROC_LUA},
+                    'raw error value')
 
     --
     -- Route error.
@@ -205,6 +221,245 @@ g.test_return_raw = function(g)
     g.router:exec(function()
         _G.add_details = nil
     end)
+end
+
+--
+-- gh-592: the synchronous call cut the storage.call() status flag out of the
+-- raw response, but the asynchronous one did not, and returned decoded values.
+--
+g.test_return_raw_async = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+
+    for _, name in ipairs({'callrw', 'callro'}) do
+        g.router:exec(function(call_name)
+            local msgpack = require('msgpack')
+            local call = ivshard.router[call_name]
+
+            local values = call(1, 'echo', {1, 2, 3},
+                {timeout = iwait_timeout, return_raw = true, is_async = true}):
+                wait_result()
+            ilt.assert(msgpack.is_object(values), 'values are raw')
+            ilt.assert_equals({values[1], values[2], values[3]}, {1, 2, 3},
+                              'raw values are intact')
+
+            local empty = call(1, 'echo', {},
+                {timeout = iwait_timeout, return_raw = true, is_async = true}):
+                wait_result()
+            ilt.assert(msgpack.is_object(empty), 'empty result is raw')
+            ilt.assert_equals(empty:decode(), {}, 'no values')
+
+            local _, err = call(1, 'box_error', {},
+                {timeout = iwait_timeout, return_raw = true, is_async = true}):
+                wait_result()
+            ilt.assert_equals(type(err), 'table', 'error is decoded')
+            ilt.assert_equals(err.code, box.error.PROC_LUA, 'error is intact')
+        end, {name})
+    end
+
+    --
+    -- The result stays packed however it is obtained, also on repeat.
+    --
+    g.router:exec(function()
+        local msgpack = require('msgpack')
+        local opts = {timeout = iwait_timeout, return_raw = true,
+                      is_async = true}
+        local future = ivshard.router.callro(1, 'echo', {1, 2, 3}, opts)
+        ilt.assert(msgpack.is_object(future:wait_result()), 'wait_result')
+        ilt.assert(msgpack.is_object(future:result()), 'result after wait')
+        ilt.assert(msgpack.is_object(future:result()), 'result again')
+
+        local through_pairs = ivshard.router.callro(1, 'echo', {1, 2, 3},
+                                                    opts)
+        local found = false
+        for _, value in through_pairs:pairs(iwait_timeout) do
+            ilt.assert(msgpack.is_object(value), 'pairs')
+            -- The status flag must be cut out: values start at [1].
+            ilt.assert_equals({value[1], value[2], value[3]}, {1, 2, 3},
+                              'pairs raw values')
+            ilt.assert_equals(value[4], nil, 'pairs has no status')
+            found = true
+        end
+        ilt.assert(found, 'pairs returned the result')
+    end)
+
+    --
+    -- An error through pairs() in the raw mode.
+    --
+    g.router:exec(function()
+        local f = ivshard.router.callro(1, 'box_error', {},
+            {timeout = iwait_timeout, return_raw = true, is_async = true})
+        local found = false
+        for _, value in f:pairs(iwait_timeout) do
+            ilt.assert_equals(value[1], nil, 'no status')
+            ilt.assert_equals(type(value[2]), 'table', 'error is decoded')
+            ilt.assert_equals(value[2].code, box.error.PROC_LUA,
+                              'error code')
+            found = true
+        end
+        ilt.assert(found, 'pairs returned the error')
+    end)
+
+    --
+    -- Without 'return_raw' the result is a plain table.
+    --
+    for _, name in ipairs({'callrw', 'callro'}) do
+        g.router:exec(function(call_name)
+            local msgpack = require('msgpack')
+            local res = ivshard.router[call_name](1, 'echo', {1, 2, 3},
+                {timeout = iwait_timeout, is_async = true}):wait_result()
+            ilt.assert(not msgpack.is_object(res), 'result is decoded')
+            ilt.assert_equals(res[1], 1, 'decoded value')
+        end, {name})
+    end
+end
+
+--
+-- A terminal error comes from the iterator as box.NULL, err.
+-- box.NULL == nil, so it looks like the end of iteration.
+-- The push before it was then taken for the final reply.
+-- With 'return_raw' it was decoded as a packed response.
+--
+g.test_return_raw_async_discard = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+
+    g.router:exec(function()
+        local msgpack = require('msgpack')
+        local replicaset = ivshard.router.internal.static_router.replicasets[
+            ivshard.router.route(1).id]
+        -- 'callro' is inherited from the metatable, so it is stubbed and
+        -- restored with rawset to keep the instance clean.
+        local old_callro = rawget(replicaset, 'callro')
+        -- The native iterator returns each reply under a key, and gets
+        -- that key back on the next call: a push, then the terminal
+        -- error as box.NULL, err, then the real end as nil, nil. The
+        -- error must not be mistaken for the end.
+        local push = msgpack.object({a = 1})
+        local err = box.error.new(box.error.PROC_LUA,
+                                  'Response is discarded')
+        local function next_f(_, i)
+            if rawequal(i, nil) then
+                return 1, push
+            end
+            if rawequal(i, 1) then
+                return box.NULL, err
+            end
+            return nil, nil
+        end
+        replicaset.callro = function()
+            return {
+                pairs = function() return next_f end,
+                is_ready = function() return true end,
+            }
+        end
+
+        local values = {}
+        for _, value in ivshard.router.callro(1, 'echo', {1},
+                {timeout = iwait_timeout, return_raw = true,
+                 is_async = true}):pairs(iwait_timeout) do
+            table.insert(values, value)
+        end
+        rawset(replicaset, 'callro', old_callro)
+
+        ilt.assert_equals(#values, 2, 'push and error are delivered')
+        ilt.assert(msgpack.is_object(values[1]), 'push stays packed')
+        ilt.assert_equals(values[1]:decode(), {a = 1}, 'push is intact')
+        ilt.assert_equals(type(values[2]), 'table', 'error is decoded')
+        ilt.assert_equals(values[2].code, box.error.PROC_LUA, 'error code')
+    end)
+end
+
+--
+-- A raw response is copied on extraction. A repeated read used to copy
+-- it again, unlike net.box, which returns the same object on every read.
+-- All the reads share one value now.
+--
+local function test_repeated_result_template(g, return_raw)
+    g.router:exec(function(return_raw)
+        local json = require('json')
+        local future = ivshard.router.callrw(1, 'echo', {1},
+            {timeout = iwait_timeout, return_raw = return_raw,
+             is_async = true})
+        local first = future:wait_result()
+        ilt.assert_not_equals(first, nil, 'result is received')
+        ilt.assert(rawequal(future:result(), first), 'result() is cached')
+        ilt.assert(rawequal(future:wait_result(), first),
+                   'wait_result() is cached')
+        local last
+        for _, value in future:pairs(iwait_timeout) do
+            last = value
+        end
+        ilt.assert(rawequal(last, first), 'pairs() shares the cached result')
+        ilt.assert_equals(json.encode(future), '[]',
+                          'the cached result is not serialized')
+        ilt.assert(rawequal(future:result(), first),
+                   'the cache survives serialization')
+    end, {return_raw})
+end
+
+g.test_return_raw_repeated_result = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+    test_repeated_result_template(g, true)
+end
+
+g.test_repeated_result = function(g)
+    test_repeated_result_template(g, false)
+end
+
+--
+-- A raw response can have a nil status: vshard.storage.call() returns one when
+-- bucket_ref() fails. In msgpack a nil in an array is packed as null and comes
+-- back as box.NULL, which is truthy. If it wasn't turned back into nil, the
+-- error would be taken for a success and returned as a value.
+--
+local function test_return_raw_nil_status_template(g, is_async)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+
+    g.router:exec(function(is_async)
+        local msgpack = require('msgpack')
+        local replicaset = ivshard.router.internal.static_router.replicasets[
+            ivshard.router.route(1).id]
+        ilt.assert_not_equals(replicaset, nil, 'replicaset is found')
+        -- 'callro' is inherited from the metatable, so it is stubbed and
+        -- restored with rawset to keep the instance clean.
+        local old_callro = rawget(replicaset, 'callro')
+        local function response()
+            return msgpack.object({box.NULL, box.error.new(
+                box.error.PROC_LUA, 'raw nil status')})
+        end
+        replicaset.callro = is_async and function()
+            return {
+                wait_result = response,
+                result = function() return nil end,
+                is_ready = function() return true end,
+                discard = function() end,
+            }
+        end or response
+
+        local ok, val, err = pcall(function()
+            if is_async then
+                return ivshard.router.callro(1, 'echo', {1},
+                    {timeout = iwait_timeout, return_raw = true,
+                     is_async = true}):wait_result()
+            end
+            return ivshard.router.callro(1, 'echo', {1},
+                {timeout = iwait_timeout, return_raw = true})
+        end)
+        rawset(replicaset, 'callro', old_callro)
+
+        ilt.assert(ok, 'call did not throw')
+        ilt.assert_equals(val, nil, 'no value')
+        ilt.assert_not_equals(err, nil, 'error is not nil')
+        ilt.assert_equals(type(err), 'table', 'error is decoded')
+        ilt.assert_equals(err.code, box.error.PROC_LUA, 'error code')
+    end, {is_async})
+end
+
+g.test_return_raw_nil_status = function(g)
+    test_return_raw_nil_status_template(g, false)
+end
+
+g.test_return_raw_nil_status_async = function(g)
+    test_return_raw_nil_status_template(g, true)
 end
 
 g.test_group_buckets = function(g)
@@ -1024,14 +1279,22 @@ end
 
 --
 -- gh-548: `TRANSFER_IS_IN_PROGRESS` error should be retryable.
+-- gh-682: the same works with `return_raw`, where the error comes packed and
+-- has to be decoded for the retry to see its code.
 --
-g.test_retryable_transfer_in_progress = function(g)
+local function test_retryable_transfer_in_progress_template(g, return_raw)
+    t.run_only_if(not return_raw or vutil.feature.netbox_return_raw)
+
+    vtest.storage_wait_bucket_sync(g.replica_1_a)
+    vtest.storage_wait_bucket_sync(g.replica_2_a)
+
     -- Resolve bucket on router.
     local bid = g.replica_2_a:exec(function()
        return _G.get_first_bucket()
     end)
     g.router:exec(function(bid, uuid)
-        local rs = ivshard.router.route(bid)
+        local rs, err = ivshard.router.route(bid)
+        ilt.assert_equals(err, nil)
         ilt.assert_equals(rs.uuid, uuid)
     end, {bid, g.replica_2_a:replicaset_uuid()})
 
@@ -1053,13 +1316,14 @@ g.test_retryable_transfer_in_progress = function(g)
     end, {bid, g.replica_1_a:replicaset_uuid()})
 
     -- Make rw request on router.
-    g.router:exec(function(bid)
+    g.router:exec(function(bid, return_raw)
         rawset(_G, 'callrw_fiber', ifiber.create(function()
             return ivshard.router.callrw(
-                bid, 'echo', {123}, {timeout = iwait_timeout})
+                bid, 'echo', {123}, {timeout = iwait_timeout,
+                                     return_raw = return_raw})
         end))
         _G.callrw_fiber:set_joinable(true)
-    end, {bid})
+    end, {bid, return_raw})
 
     -- End bucket send.
     g.replica_1_a:exec(function()
@@ -1073,21 +1337,44 @@ g.test_retryable_transfer_in_progress = function(g)
     end)
 
     -- Request should end successfully.
-    g.router:exec(function()
+    g.router:exec(function(return_raw)
+        local msgpack = require('msgpack')
         local ok, res, err = _G.callrw_fiber:join()
         ilt.assert(ok)
-        ilt.assert_equals(err, nil)
-        ilt.assert_equals(res, 123)
+        ilt.assert_equals(err, nil, 'no error')
+        if return_raw then
+            ilt.assert(msgpack.is_object(res), 'result is raw')
+            ilt.assert_equals(res[1], 123, 'retried and got the value')
+        else
+            ilt.assert_equals(res, 123, 'retried and got the value')
+        end
         _G.callrw_fiber = nil
-    end)
+    end, {return_raw})
 
-    -- Return the bucket back.
+    -- Return the bucket back and restore the router's route cache.
     g.replica_1_a:exec(function(bid, uuid)
         local _, err = ivshard.storage.bucket_send(
             bid, uuid, {timeout = iwait_timeout})
         ilt.assert_equals(err, nil)
         _G.bucket_gc_wait()
     end, {bid, g.replica_2_a:replicaset_uuid()})
+    g.router:exec(function(bid, uuid)
+        ivshard.router._bucket_reset(bid)
+        ilt.helpers.retrying({timeout = iwait_timeout}, function()
+            ivshard.router.discovery_wakeup()
+            local rs, err = ivshard.router.route(bid)
+            ilt.assert_equals(err, nil)
+            ilt.assert_equals(rs.uuid, uuid)
+        end)
+    end, {bid, g.replica_2_a:replicaset_uuid()})
+end
+
+g.test_retryable_transfer_in_progress = function(g)
+    test_retryable_transfer_in_progress_template(g, false)
+end
+
+g.test_retryable_transfer_in_progress_raw = function(g)
+    test_retryable_transfer_in_progress_template(g, true)
 end
 
 --

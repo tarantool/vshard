@@ -472,6 +472,10 @@ local function vshard_future_serialize(self)
     -- recursive serialization.
     local s = setmetatable(table.deepcopy(self), {})
     s._base = nil
+    s._do_return_raw = nil
+    -- Keep the internal cache out of the copy. In the non-raw mode it has
+    -- been deep-copied above, in the raw mode it is a shared msgpack object.
+    s._result = nil
     return s
 end
 
@@ -479,8 +483,34 @@ local function vshard_future_is_ready(self)
     return self._base:is_ready()
 end
 
-local function vshard_future_wrap_result(res)
+--
+-- Cut the storage.call() status flag out of a raw response. The rest is
+-- repacked into a new array and stays packed, except the error: lerror.make()
+-- does not understand msgpack, and the router retry needs err.code.
+--
+local function storage_call_raw_extract(res)
+    local it = res:iterator()
+    local count = it:decode_array_header()
+    -- A nil status is packed as null and decoded as box.NULL, which is truthy.
+    -- So only true means success.
+    local status = it:decode()
+    if status ~= true then
+        -- The error is the only value in a failed response.
+        return false, it:decode()
+    end
+    -- An empty result stays an empty object, same as in raw netbox.
+    return true, it:take_array(count - 1)
+end
+
+local function vshard_future_wrap_result(res, do_return_raw)
     local storage_ok, err
+    if do_return_raw and msgpack_is_object(res) then
+        storage_ok, res = storage_call_raw_extract(res)
+        if not storage_ok then
+            return nil, lerror.make(res)
+        end
+        return res
+    end
     storage_ok, res, err = res[1], res[2], res[3]
     if storage_ok then
         if res == nil and err ~= nil then
@@ -491,20 +521,31 @@ local function vshard_future_wrap_result(res)
     return nil, lerror.make(res)
 end
 
-local function vshard_future_result(self)
-    local res, err = self._base:result()
+--
+-- Every read wraps the base result into a new object, and the raw one also
+-- copies the payload. net.box instead returns the same object each time.
+-- Cache it, so result(), wait_result() and pairs() share one copy.
+--
+local function vshard_future_unpack(self, fetch, ...)
+    local result = self._result
+    if result ~= nil then
+        return result
+    end
+    local res, err = fetch(self._base, ...)
     if res == nil then
         return nil, lerror.make(err)
     end
-    return vshard_future_wrap_result(res)
+    result, err = vshard_future_wrap_result(res, self._do_return_raw)
+    self._result = result
+    return result, err
+end
+
+local function vshard_future_result(self)
+    return vshard_future_unpack(self, self._base.result)
 end
 
 local function vshard_future_wait_result(self, timeout)
-    local res, err = future_wait(self._base, timeout)
-    if res == nil then
-        return nil, lerror.make(err)
-    end
-    return vshard_future_wrap_result(res)
+    return vshard_future_unpack(self, future_wait, timeout)
 end
 
 local function vshard_future_discard(self)
@@ -544,8 +585,11 @@ local function vshard_future_iter_next(iter, i)
         return nil, nil
     end
     -- Will not block because the request is already finished.
-    if base_next(base, i) == nil then
-        res, err = vshard_future_wrap_result(res)
+    -- A terminal error is reported as box.NULL, err, and box.NULL == nil.
+    -- So only the pair nil, nil marks the real end of iteration.
+    local next_i, next_res = base_next(base, i)
+    if next_i == nil and next_res == nil then
+        res, err = vshard_future_result(base_req)
         if res ~= nil then
             return i, res
         end
@@ -584,9 +628,10 @@ local vshard_future_mt = {
 -- So vshard.router.call should wrap a future object with its own
 -- unpacker of result.
 --
-local function vshard_future_new(future)
+local function vshard_future_new(future, do_return_raw)
     -- Use '_' as a prefix so as users could use all normal names.
-    return setmetatable({_base = future}, vshard_future_mt)
+    return setmetatable({_base = future, _do_return_raw = do_return_raw},
+                        vshard_future_mt)
 end
 
 -- Perform shard operation
@@ -645,18 +690,8 @@ local function router_call_impl(router, bucket_id, mode, prefer_replica,
                 replicaset[call](replicaset, 'vshard.storage.call',
                                  {bucket_id, mode, func, args}, opts)
             if do_return_raw and msgpack_is_object(storage_call_status) then
-                -- Storage.call returns in the first value a flag whether user's
-                -- function threw an exception or not. Need to extract it.
-                -- Unfortunately, it forces to repack the rest of values into a
-                -- new array. But the values themselves are not decoded.
-                local it = storage_call_status:iterator()
-                local count = it:decode_array_header()
-                storage_call_status = it:decode()
-                -- When no values, nil is not packed into msgpack object. Same
-                -- as in raw netbox.
-                if count > 1 then
-                    call_status = it:take_array(count - 1)
-                end
+                storage_call_status, call_status =
+                    storage_call_raw_extract(storage_call_status)
                 call_error = nil
             end
             if storage_call_status then
@@ -669,7 +704,8 @@ local function router_call_impl(router, bucket_id, mode, prefer_replica,
                     -- values: true/false and func result. But
                     -- async returns future object. No true/false
                     -- nor func result. So return the first value.
-                    return vshard_future_new(storage_call_status)
+                    return vshard_future_new(storage_call_status,
+                                             do_return_raw)
                 end
             end
             err = lerror.make(call_status)
