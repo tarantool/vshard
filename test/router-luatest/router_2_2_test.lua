@@ -369,6 +369,43 @@ g.test_return_raw_async_discard = function(g)
 end
 
 --
+-- A raw response is copied on extraction. A repeated read used to copy
+-- it again, unlike net.box, which returns the same object on every read.
+-- All the reads share one value now.
+--
+local function test_repeated_result_template(g, return_raw)
+    g.router:exec(function(return_raw)
+        local json = require('json')
+        local future = ivshard.router.callrw(1, 'echo', {1},
+            {timeout = iwait_timeout, return_raw = return_raw,
+             is_async = true})
+        local first = future:wait_result()
+        ilt.assert_not_equals(first, nil, 'result is received')
+        ilt.assert(rawequal(future:result(), first), 'result() is cached')
+        ilt.assert(rawequal(future:wait_result(), first),
+                   'wait_result() is cached')
+        local last
+        for _, value in future:pairs(iwait_timeout) do
+            last = value
+        end
+        ilt.assert(rawequal(last, first), 'pairs() shares the cached result')
+        ilt.assert_equals(json.encode(future), '[]',
+                          'the cached result is not serialized')
+        ilt.assert(rawequal(future:result(), first),
+                   'the cache survives serialization')
+    end, {return_raw})
+end
+
+g.test_return_raw_repeated_result = function(g)
+    t.run_only_if(vutil.feature.netbox_return_raw)
+    test_repeated_result_template(g, true)
+end
+
+g.test_repeated_result = function(g)
+    test_repeated_result_template(g, false)
+end
+
+--
 -- A raw response can have a nil status: vshard.storage.call() returns one when
 -- bucket_ref() fails. In msgpack a nil in an array is packed as null and comes
 -- back as box.NULL, which is truthy. If it wasn't turned back into nil, the

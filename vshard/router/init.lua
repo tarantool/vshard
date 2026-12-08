@@ -473,6 +473,9 @@ local function vshard_future_serialize(self)
     local s = setmetatable(table.deepcopy(self), {})
     s._base = nil
     s._do_return_raw = nil
+    -- Keep the internal cache out of the copy. In the non-raw mode it has
+    -- been deep-copied above, in the raw mode it is a shared msgpack object.
+    s._result = nil
     return s
 end
 
@@ -518,20 +521,31 @@ local function vshard_future_wrap_result(res, do_return_raw)
     return nil, lerror.make(res)
 end
 
-local function vshard_future_result(self)
-    local res, err = self._base:result()
+--
+-- Every read wraps the base result into a new object, and the raw one also
+-- copies the payload. net.box instead returns the same object each time.
+-- Cache it, so result(), wait_result() and pairs() share one copy.
+--
+local function vshard_future_unpack(self, fetch, ...)
+    local result = self._result
+    if result ~= nil then
+        return result
+    end
+    local res, err = fetch(self._base, ...)
     if res == nil then
         return nil, lerror.make(err)
     end
-    return vshard_future_wrap_result(res, self._do_return_raw)
+    result, err = vshard_future_wrap_result(res, self._do_return_raw)
+    self._result = result
+    return result, err
+end
+
+local function vshard_future_result(self)
+    return vshard_future_unpack(self, self._base.result)
 end
 
 local function vshard_future_wait_result(self, timeout)
-    local res, err = future_wait(self._base, timeout)
-    if res == nil then
-        return nil, lerror.make(err)
-    end
-    return vshard_future_wrap_result(res, self._do_return_raw)
+    return vshard_future_unpack(self, future_wait, timeout)
 end
 
 local function vshard_future_discard(self)
@@ -575,7 +589,7 @@ local function vshard_future_iter_next(iter, i)
     -- So only the pair nil, nil marks the real end of iteration.
     local next_i, next_res = base_next(base, i)
     if next_i == nil and next_res == nil then
-        res, err = vshard_future_wrap_result(res, base_req._do_return_raw)
+        res, err = vshard_future_result(base_req)
         if res ~= nil then
             return i, res
         end
