@@ -716,3 +716,31 @@ test_group.test_error_msg_is_preserved = function(g)
     test_error_msg_is_preserved_template(g, false)
     test_error_msg_is_preserved_template(g, true)
 end
+
+test_group.test_force_create_large_bucket_ids = function(g)
+    g.replica_1_a:exec(function()
+        local storage = ivshard.storage
+        local space = box.space._bucket
+        local last = 2^53 - 1
+        local chunk = ivconst.BUCKET_CHUNK_SIZE
+        local count = space:count()
+        -- The invalid ID is in the second transaction of this request.
+        local ok, err = storage.bucket_force_create(last - chunk, chunk + 2)
+        ilt.assert_equals(ok, nil)
+        ilt.assert_not_equals(err, nil)
+        ilt.assert_equals(space:count(), count)
+
+        ilt.assert(storage.bucket_force_create(last - 2, 3))
+        for offset = 0, 2 do
+            local id = last - offset
+            local bucket = space:get({id})
+            ilt.assert_equals(tonumber(bucket.id), id)
+            ilt.assert_equals(bucket.status, ivconst.BUCKET.ACTIVE)
+        end
+        storage.internal.is_bucket_protected = false
+        for offset = 0, 2 do
+            storage.bucket_force_drop(last - offset)
+        end
+        storage.internal.is_bucket_protected = true
+    end)
+end
