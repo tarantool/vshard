@@ -397,7 +397,15 @@ local cfg_template = {
     },
     bucket_count = {
         type = 'positive integer', name = 'Bucket count', is_optional = true,
-        default = consts.DEFAULT_BUCKET_COUNT
+        default = consts.DEFAULT_BUCKET_COUNT, max = consts.MAX_SAFE_BUCKET_ID,
+    },
+    max_bucket_id = {
+        type = 'positive integer', name = 'Max bucket id', is_optional = true,
+        max = consts.MAX_SAFE_BUCKET_ID,
+    },
+    min_bucket_id = {
+        type = 'positive integer', name = 'Min bucket id', is_optional = true,
+        default = 1, max = consts.MAX_SAFE_BUCKET_ID,
     },
     rebalancer_disbalance_threshold = {
         type = 'non-negative number', name = 'Rebalancer disbalance threshold',
@@ -543,6 +551,10 @@ local function cfg_check(shard_cfg, old_cfg)
     shard_cfg = table.deepcopy(shard_cfg)
     local ctx = {is_named = shard_cfg.identification_mode == 'name_as_key'}
     validate_config(shard_cfg, cfg_template, ctx)
+    shard_cfg.max_bucket_id = shard_cfg.max_bucket_id or shard_cfg.bucket_count
+    if shard_cfg.min_bucket_id > shard_cfg.max_bucket_id then
+        error('min_bucket_id must not be greater than max_bucket_id')
+    end
     if not old_cfg then
         return shard_cfg
     end

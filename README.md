@@ -126,6 +126,11 @@ local cfg = {
 
 * `sharding` defines logical topology of sharded Tarantool cluster;
 * `bucket_count` total bucket count in a cluster. **It can not be changed after bootstrap!**;
+* `min_bucket_id` and `max_bucket_id` set the inclusive range for
+  `router.call*` and `router.buckets_info()`. The defaults are 1 and
+  `bucket_count`, respectively. Both bounds must be positive integers up to
+  `2^53 - 1`, and the minimum must be at most the maximum. Each router
+  instance can select its own range.
 * `rebalancer_disbalance_threshold` maximal bucket disbalance percents. Disbalance for each replicaset is calculated by formula: `|etalon_bucket_count - real_bucket_count| / etalon_bucket_count * 100`.
 * `rebalancer_max_receiving` maximal bucket count that can be received in parallel by single replicaset. This count must be limited, because else, when a new replicaset is added to a cluster, the rebalancer would send to it very big amount of buckets from existing replicasets - it produces heavy load on a new replicaset to apply all these buckets.
 
@@ -303,12 +308,20 @@ result = vshard.router.call(bucket_id, mode, func, args)
 vshard.router.call() routes result = func(unpack(args)) call to a shard
 which serves `bucket_id`.
 
-`bucket_id` is just a regular number in range 1..`bucket_count`, where
-`bucket_count` is configuration parameter. This number can be assigned in
-arbitrary way by client application. Sharded Tarantool cluster uses this
-number as an opaque unique identifier to distribute data across replicasets. It
-is guaranteed that all records with the same `bucket_id` will be stored on the
-same replicaset.
+`bucket_id` is a Lua number. By default IDs run from 1 to `bucket_count`.
+Applications that assign IDs themselves can configure the router to use a
+different range. For example, three existing buckets with IDs
+`1048576..1048578` can be addressed by setting `min_bucket_id = 1048576`
+and `max_bucket_id = 1048578`. Set `bucket_count` to the number of buckets
+in the entire cluster, including buckets used by other applications.
+Cluster bootstrap and the built-in hash functions use IDs from 1 to
+`bucket_count`. Applications using a shifted range create the buckets and
+compute their IDs explicitly.
+
+For remote calls, choose IDs that the Tarantool MsgPack decoder returns as
+Lua numbers. For example, on Tarantool 2.11.2 and 3.9.0 IDs of `10^14`
+and above decode as cdata and cannot be used by `storage.bucket_stat()`.
+All records with the same `bucket_id` are stored on the same replicaset.
 
 ## Router public API
 
@@ -325,6 +338,12 @@ Call function `func` on a shard which serves `bucket_id`,
 #### `netbox, err = vshard.router.route(bucket_id)`
 
 Return replicaset object for specified `bucket_id`.
+
+#### `info = vshard.router.buckets_info([offset[, limit]])`
+
+Return bucket status keyed by ID. Offset zero starts at `min_bucket_id`.
+For the range `1048576..1048578`, `buckets_info(1, 1)` returns the entry
+for `1048577`. The last page ends at `max_bucket_id`.
 
 #### `replicaset, err = vshard.router.routeall()`
 
