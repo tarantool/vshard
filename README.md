@@ -485,9 +485,12 @@ vshard.storage.bucket_collect(1)
       - [5, 1, 'Customer 5']
 ```
 
-#### `status = bucket_force_create(bucket_id)`
+#### `status, err = bucket_force_create(first_bucket_id[, count])`
 
-Force creation of `bucket_id` on this replicaset.
+Create `count` consecutive buckets on this replicaset, starting at
+`first_bucket_id`. The default count is 1. For a nonempty range, the first
+ID must be a nonnegative integer and the last ID must be at most
+`2^53 - 1`. An invalid range returns an error before creating any buckets.
 Use only for manual recovery or initial redistribution.
 
 #### `status = bucket_force_drop(bucket_id)`

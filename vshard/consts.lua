@@ -34,6 +34,8 @@ return {
     REPLICATION_THRESHOLD_FAIL = 10,
 
     DEFAULT_BUCKET_COUNT = 3000;
+    -- Lua numbers can distinguish adjacent integer IDs up to this limit.
+    MAX_SAFE_BUCKET_ID = 2^53 - 1,
     BUCKET_SENT_GARBAGE_DELAY = 60;
     BUCKET_CHUNK_SIZE = 1000;
     LUA_CHUNK_SIZE = 100000,
