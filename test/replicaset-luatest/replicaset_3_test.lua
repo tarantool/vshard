@@ -1186,3 +1186,78 @@ test_group.test_conn_recovery_service_during_replica_backoff = function(g)
     g.replica_1_b:exec(function() ivshard.storage.enable() end)
     wait_conn_recovery_service_activity(rs, uuid_1_b, 'idling')
 end
+
+--
+-- gh-500: failover says 'All replicas are ok' only when all replicas
+-- are healthy.
+--
+test_group.test_failover_all_replicas_ok = function(g)
+    local new_cfg_template = table.deepcopy(cfg_template)
+    new_cfg_template.sharding[1].replicas.replica_1_b.zone = 2
+    new_cfg_template.sharding[1].replicas.replica_1_a.zone = 3
+    new_cfg_template.sharding[1].replicas.replica_1_c.zone = 4
+    new_cfg_template.zone = 1
+    new_cfg_template.weights = {
+        [1] = {
+            [2] = 1,
+            [3] = 2,
+            [4] = 3,
+        }
+    }
+    local new_global_cfg = vcfg.check(vtest.config_new(new_cfg_template))
+    new_global_cfg.failover_interval = 0.05
+    new_global_cfg.failover_ping_timeout = 0.5
+
+    local uuid_c = g.replica_1_c:instance_uuid()
+    local srv = server:new({alias = 'failover_all_replicas_ok'})
+    srv:start()
+
+    -- Start with one replica stopped so health_status cannot become
+    -- green, while replicaset_failover still completes without errors.
+    vtest.storage_stop(g.replica_1_c)
+
+    srv:exec(function(cfg, down_uuid, timeout)
+        local vreplicaset = require('vshard.replicaset')
+        local _, rs = next(vreplicaset.buildall(cfg))
+        rawset(_G, 'rs', rs)
+        ilt.assert(rs:wait_connected_all({timeout = timeout,
+                                          except = down_uuid}))
+        vreplicaset.create_workers({rs})
+        for _, replica in pairs(rs.replicas) do
+            replica.worker:add_service('replica_failover')
+            replica.worker:add_service('replica_conn_recovery')
+        end
+        rs.worker:add_service('replicaset_failover')
+    end, {new_global_cfg, uuid_c, vtest.wait_timeout})
+
+    t.helpers.retrying(timeout_opts, function()
+        srv:exec(function(down_uuid)
+            local vconst = require('vshard.consts')
+            local s = _G.rs.worker.services['replicaset_failover']
+            ilt.assert_not_equals(s.data.info, nil)
+            ilt.assert_equals(s.data.info.status, 'ok')
+            ilt.assert_ge(s.data.info.status_idx, 2)
+            ilt.assert_equals(_G.rs.replicas[down_uuid].health_status,
+                              vconst.STATUS.RED)
+            ilt.assert_equals(s.data.prev_was_ok, false)
+        end, {uuid_c})
+    end)
+
+    t.assert_not(srv:grep_log('All replicas are ok'))
+
+    -- Restart replica_1_c and wait until all replicas become healthy.
+    vtest.storage_start(g.replica_1_c, global_cfg)
+    t.helpers.retrying(timeout_opts, function()
+        srv:exec(function(up_uuid)
+            local vconst = require('vshard.consts')
+            local s = _G.rs.worker.services['replicaset_failover']
+            ilt.assert_equals(_G.rs.replicas[up_uuid].health_status,
+                              vconst.STATUS.GREEN)
+            ilt.assert_equals(s.data.prev_was_ok, true)
+            ilt.assert_equals(s.data.info.status, 'ok')
+        end, {uuid_c})
+    end)
+    t.assert(srv:grep_log('All replicas are ok'))
+
+    srv:drop()
+end

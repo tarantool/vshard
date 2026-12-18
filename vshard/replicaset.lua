@@ -1874,6 +1874,7 @@ end
 
 --
 -- Update the health_status of all replicas in the replicaset.
+-- @retval boolean Whether all replicas are healthy (green).
 --
 local function replicaset_failover_update_health(replicaset, now)
     -- The replication health check must be applied iff there's node in
@@ -1887,6 +1888,7 @@ local function replicaset_failover_update_health(replicaset, now)
             break
         end
     end
+    local all_replicas_ok = true
     for _, r in pairs(replicaset.replicas) do
         local status, reason = replica_check_health(r, now)
         if is_replication_alive and status < r.replication_status then
@@ -1895,7 +1897,11 @@ local function replicaset_failover_update_health(replicaset, now)
                                    r.name or r.uuid)
         end
         replica_update_status(r, 'health_status', status, reason)
+        if status ~= SGREEN then
+            all_replicas_ok = false
+        end
     end
+    return all_replicas_ok
 end
 
 --
@@ -1923,14 +1929,16 @@ end
 -- Detect not optimal or disconnected replicas. For not optimal
 -- try to update them to optimal, and down priority of
 -- disconnected replicas.
--- @retval true A replica of an replicaset has been changed.
+-- @retval boolean Whether all replicas in the replicaset are
+--                 healthy (green).
 --
 local function replicaset_failover_step(replicaset)
     if not replicaset.replicas or not next(replicaset.replicas) then
         return false
     end
     local curr_ts = fiber_clock()
-    replicaset_failover_update_health(replicaset, curr_ts)
+    local all_replicas_ok = replicaset_failover_update_health(replicaset,
+                                                              curr_ts)
     local old_replica = replicaset.replica
     if replicaset_failover_need_up_priority(replicaset, curr_ts) then
         replicaset:up_replica_priority()
@@ -1940,9 +1948,8 @@ local function replicaset_failover_step(replicaset)
     end
     if old_replica ~= replicaset.replica then
         log.info('New replica %s for %s', replicaset.replica, replicaset)
-        return true
     end
-    return false
+    return all_replicas_ok
 end
 
 --
@@ -1982,29 +1989,23 @@ local function replicaset_failover_service_step(replicaset, data)
     end
     data.info:next_iter()
     data.info:set_activity('updating replicas')
-    local ok, replica_is_changed = pcall(replicaset_failover_step, replicaset)
+    local ok, all_ok = pcall(replicaset_failover_step, replicaset)
     if not ok then
-        data.limiter:log_error(replica_is_changed, data.info:set_status_error(
+        data.limiter:log_error(all_ok, data.info:set_status_error(
                    'Error during failovering: %s',
-                   lerror.make(replica_is_changed)))
-        replica_is_changed = true
+                   lerror.make(all_ok)))
+        all_ok = false
     else
         data.info:set_status_ok()
-        if not data.prev_was_ok then
+        if not data.prev_was_ok and all_ok then
             log.info('All replicas are ok')
         end
     end
-    data.prev_was_ok = not replica_is_changed
-    local logf
-    if replica_is_changed then
-        logf = log.info
-    else
-        -- In any case it is necessary to periodically log
-        -- failover heartbeat.
-        logf = log.verbose
-    end
-    logf('Failovering step is finished. Schedule next after %f seconds',
-         replicaset.failover_interval)
+    data.prev_was_ok = all_ok
+    -- In any case it is necessary to periodically log
+    -- failover heartbeat.
+    log.verbose('Failovering step is finished. Schedule next after ' ..
+                '%f seconds', replicaset.failover_interval)
     data.info:set_activity('idling')
     return replicaset.failover_interval
 end
