@@ -58,6 +58,8 @@
 --      replica = <nearest available replica object>,
 --      balance_i = <index of a next replica in priority_list to
 --                   use for a load-balanced request>,
+--      balance_i_replica = <same as balance_i, but for requests preferring
+--                           replicas>,
 --      replica_up_ts = <timestamp updated on each attempt to
 --                       connect to the nearest replica>,
 --      name = <replicaset_name>,
@@ -856,9 +858,11 @@ end
 --
 local function replicaset_template_multicallro(prefer_replica, balance)
     --
-    -- Stateful balancing (balance = true) changes the current
-    -- replicaset.balance_i, consequently balancing is preserved between
-    -- requests, sequential requests will go to different replicas.
+    -- Stateful balancing (balance = true) changes the current balancing
+    -- cursor in the replicaset object, consequently balancing is preserved
+    -- between requests, sequential requests will go to different replicas.
+    -- Requests preferring replicas use their own cursor so as not to affect
+    -- balancing of requests which can use both the master and the replicas.
     --
     -- Stateless balancing (balance = false) is local to the current call, it
     -- doesn't change priority list, every new request is firstly made to the
@@ -870,8 +874,13 @@ local function replicaset_template_multicallro(prefer_replica, balance)
         local pl = replicaset.priority_list
         local size = #pl
         if balance then
-            i = replicaset.balance_i
-            replicaset.balance_i = i % size + 1
+            if prefer_replica then
+                i = replicaset.balance_i_replica
+                replicaset.balance_i_replica = i % size + 1
+            else
+                i = replicaset.balance_i
+                replicaset.balance_i = i % size + 1
+            end
         else
             i = state.balance_i
             state.balance_i = state.balance_i % size + 1
@@ -1644,6 +1653,7 @@ local function buildall(sharding_cfg)
             bucket_count = 0,
             lock = replicaset.lock,
             balance_i = 1,
+            balance_i_replica = 1,
             is_master_auto = replicaset.master == 'auto',
             master_cond = fiber.cond(),
             master_wait_count = 0,
