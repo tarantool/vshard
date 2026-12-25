@@ -34,6 +34,9 @@ them) and have its own test usually. To run the tests this should work:
   * `cd test`;
   * `python test-run.py` or `./test-run.py`;
 
+See [Performance benchmarks](perf/README.md) for running benchmarks and
+comparing performance results.
+
 ## Configuration
 
 A Tarantool sharded cluster consists of the following components:
