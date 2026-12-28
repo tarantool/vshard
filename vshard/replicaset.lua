@@ -1087,6 +1087,22 @@ local function replicaset_tostring(is_outdated)
     end
 end
 
+local function replica_rebind_conn(replica, old_replica)
+    if replica.fetch_schema ~= old_replica.fetch_schema then
+        return
+    end
+    local conn = old_replica.conn
+    if conn == nil then
+        replica.activity_ts = old_replica.activity_ts
+        return
+    end
+
+    old_replica.conn = nil
+    replica.conn = conn
+    replica.activity_ts = old_replica.activity_ts
+    conn.replica = replica
+end
+
 --
 -- Copy netbox connections from old replica objects to new ones
 -- and outdate old objects.
@@ -1108,15 +1124,7 @@ local function rebind_replicasets(replicasets, old_replicasets)
                 replica.net_sequential_ok = old_replica.net_sequential_ok
                 replica.net_sequential_fail = old_replica.net_sequential_fail
 
-                if replica.fetch_schema == old_replica.fetch_schema then
-                    local conn = old_replica.conn
-                    old_replica.conn = nil
-                    replica.conn = conn
-                    replica.activity_ts = old_replica.activity_ts
-                    if conn then
-                        conn.replica = replica
-                    end
-                end
+                replica_rebind_conn(replica, old_replica)
             end
         end
         if old_replicaset then
