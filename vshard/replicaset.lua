@@ -230,6 +230,10 @@ local function conn_vconnect_check_or_close(conn)
     return ok, err
 end
 
+local function vconnect_is_ready(vconn)
+    return not vconn or (vconn.future and vconn.future:is_ready())
+end
+
 --
 -- Wait until the future object is ready. Returns remaining timeout.
 -- @retval timeout; Future boject is ready.
@@ -241,7 +245,7 @@ local function conn_vconnect_wait(conn, timeout)
     -- conn.vconnect may be nil, if connection was created on old version
     -- and the storage was reloaded to a new one. It's also nil, when
     -- all checks were already done.
-    if not vconn or (vconn.future and vconn.future:is_ready()) then
+    if vconnect_is_ready(vconn) then
         return timeout
     end
     local deadline = fiber_clock() + timeout
@@ -355,7 +359,7 @@ local function netbox_wait_connected(conn, timeout)
         end
         timeout = deadline - fiber_clock()
     until conn:is_connected()
-    return conn_vconnect_wait(conn, timeout)
+    return timeout
 end
 
 --
@@ -522,7 +526,12 @@ local function replicaset_wait_connected(replicaset, timeout)
         return nil, timeout
     end
     local conn = replica_connect(master)
-    return netbox_wait_connected(conn, timeout)
+    local err
+    timeout, err = netbox_wait_connected(conn, timeout)
+    if not timeout then
+        return nil, err
+    end
+    return conn_vconnect_wait(conn, timeout)
 end
 
 --
@@ -539,8 +548,12 @@ local function replicaset_wait_connected_all(replicaset, opts)
                 goto next_check
             end
             local conn = replica_connect(replica)
-            if not conn:is_connected() then
+            if not conn:is_connected() or
+               not vconnect_is_ready(conn.vconnect) then
                 timeout, err = netbox_wait_connected(conn, timeout)
+                if timeout then
+                    timeout, err = conn_vconnect_wait(conn, timeout)
+                end
                 if not timeout then
                     return nil, err, replica_id
                 end
@@ -666,7 +679,7 @@ end
 -- @retval false, ... Response is not received. It can be timeout
 --         or unexpectedly closed connection.
 --
-local function replica_call(replica, func, args, opts)
+local function replica_request(replica, func, args, opts)
     assert(opts and opts.timeout)
     replica.activity_ts = fiber_clock()
     local conn = replica.conn
@@ -711,14 +724,20 @@ local function replica_call(replica, func, args, opts)
         replica.limiter:log_error(err,
             "Exception during calling '%s' on '%s': %s", func, replica, err)
         return false, nil, lerror.make(err)
-    else
-        replica_on_success_request(replica)
     end
     if storage_status == nil then
         -- Workaround for `not msgpack.NULL` magic.
         storage_status = nil
     end
     return true, storage_status, retval, error_object
+end
+
+local function replica_call(replica, func, args, opts)
+    local ok, res, retval, err = replica_request(replica, func, args, opts)
+    if ok then
+        replica_on_success_request(replica)
+    end
+    return ok, res, retval, err
 end
 
 --
@@ -1004,6 +1023,20 @@ local function replicaset_template_multicallro(prefer_replica, balance)
     end
 end
 
+local function account_remaining_requests(replicas, futures, after_id,
+                                          expired_budget)
+    for id, future in next, futures, after_id do
+        local replica = replicas[id]
+        if future:is_ready() then
+            if future:result() ~= nil then
+                replica_on_success_request(replica)
+            end
+        elseif expired_budget and expired_budget >= replica.net_timeout then
+            replica_on_failed_request(replica)
+        end
+    end
+end
+
 --
 -- Sends asynchronous requests to passed replicas and wait until all the
 -- responses will be received.
@@ -1017,6 +1050,7 @@ end
 --
 local function replicas_map_call(replicas, func, args, opts)
     local timeout = opts.timeout or consts.CALL_TIMEOUT_MIN
+    local rpc_budget = timeout
     local except = opts.except
     local deadline = fiber_clock() + timeout
     local _, res, err, err_id, map
@@ -1030,9 +1064,10 @@ local function replicas_map_call(replicas, func, args, opts)
         if id == except then
             goto next_call
         end
-        _, res, err = replica_call(replica, func, args, opts_call)
+        _, res, err = replica_request(replica, func, args, opts_call)
         if res == nil then
             err_id = id
+            account_remaining_requests(replicas, futures)
             goto fail
         end
         futures[id] = res
@@ -1045,10 +1080,21 @@ local function replicas_map_call(replicas, func, args, opts)
     map = table.new(0, replica_count)
     for id, future in pairs(futures) do
         res, err = future_wait(future, timeout)
+        local replica = replicas[id]
         if res == nil then
             err_id = id
+            -- All requests share a deadline. A remote timeout, however,
+            -- arrives on a ready future and says nothing about the others.
+            local timed_out = err and lerror.is_timeout(err) and
+                              not future:is_ready()
+            if timed_out and rpc_budget >= replica.net_timeout then
+                replica_on_failed_request(replica)
+            end
+            account_remaining_requests(replicas, futures, id,
+                                       timed_out and rpc_budget)
             goto fail
         end
+        replica_on_success_request(replica)
         map[id] = res
         timeout = deadline - fiber_clock()
     end
@@ -1719,30 +1765,36 @@ local function buildall(sharding_cfg)
 end
 
 local function wait_masters_connect(replicasets, timeout)
-    local err, err_id
+    local err
     -- Start connecting to all masters in parallel.
     local deadline = fiber_clock() + timeout
     for _, replicaset in pairs(replicasets) do
         local master
         master, err = replicaset:wait_master(timeout)
         if not master then
-            err_id = replicaset.id
-            goto fail
+            return nil, err, replicaset.id
         end
         replica_connect(master)
         timeout = deadline - fiber_clock()
     end
-    -- Wait until all connections are established.
-    for _, replicaset in pairs(replicasets) do
-        timeout, err = replicaset:wait_connected(timeout)
-        if not timeout then
-            err_id = replicaset.id
-            goto fail
+    -- A wait can invalidate a master or connection checked earlier.
+    -- Finish only after a full pass without waiting.
+    local ready
+    repeat
+        ready = true
+        for _, rs in pairs(replicasets) do
+            local conn = rs.master and rs.master.conn
+            if not conn or not conn:is_connected() or
+               not vconnect_is_ready(conn.vconnect) then
+                timeout, err = rs:wait_connected(deadline - fiber_clock())
+                if not timeout then
+                    return nil, err, rs.id
+                end
+                ready = false
+            end
         end
-    end
-    do return timeout end
-    ::fail::
-    return nil, err, err_id
+    until ready
+    return timeout
 end
 
 --

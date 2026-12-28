@@ -195,6 +195,39 @@ test_group.test_local_call = function(g)
     end)
 end
 
+test_group.test_saved_bucket_getters_after_reload = function(g)
+    g.replica_1_a:exec(function(bid)
+        local storage = ivshard.storage
+        local internal = storage.internal
+        local count = storage.buckets_count
+        local all_rw = internal.bucket_are_all_rw
+        local initial_count = count()
+        ilt.assert_equals(all_rw(), true)
+
+        setmetatable(internal, nil) -- First reload from the old cache layout.
+        package.loaded['vshard.storage'] = nil
+        ivshard.storage = require('vshard.storage')
+        ilt.assert_equals(count(), initial_count)
+
+        _G.bucket_recovery_pause()
+        local buckets = box.space._bucket
+        buckets:insert{bid, 'receiving'}
+        local new_count, writable = count(), all_rw()
+        local cached = rawget(internal, 'bucket_are_all_rw_cache')
+        box.begin()
+        buckets:update(bid, {{'=', 2, 'garbage'}})
+        buckets:delete(bid)
+        box.commit()
+        _G.bucket_recovery_continue()
+
+        ilt.assert_equals(new_count, initial_count + 1)
+        ilt.assert_equals(writable, false)
+        ilt.assert_equals(cached, false)
+        ilt.assert_equals(count(), initial_count)
+        ilt.assert_equals(all_rw(), true)
+    end, {cfg_template.bucket_count + 1})
+end
+
 --
 -- gh-464: hot reload with named identification is broken.
 --
