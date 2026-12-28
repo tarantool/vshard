@@ -617,7 +617,7 @@ local function router_call_impl(router, bucket_id, mode, prefer_replica,
     if type(bucket_id) ~= 'number' then
         error('Usage: call(bucket_id, mode, func, args, opts)')
     end
-    if bucket_id > router.total_bucket_count or bucket_id <= 0 then
+    if bucket_id > router.max_bucket_id or bucket_id < router.min_bucket_id then
         error('Bucket is unreachable: bucket id is out of range')
     end
     local call
@@ -1291,6 +1291,8 @@ local function router_cfg(router, cfg, is_reload)
     lreplicaset.create_workers(new_replicasets)
     router.connection_outdate_delay = vshard_cfg.connection_outdate_delay
     router.total_bucket_count = vshard_cfg.bucket_count
+    router.max_bucket_id = vshard_cfg.max_bucket_id
+    router.min_bucket_id = vshard_cfg.min_bucket_id
     router.current_cfg = cfg
     router.replicasets = new_replicasets
     router.sync_timeout = vshard_cfg.sync_timeout
@@ -1584,17 +1586,20 @@ local function router_buckets_info(router, offset, limit)
         error('Usage: buckets_info(offset, limit)')
     end
     offset = offset or 0
-    limit = limit or router.total_bucket_count
+    limit = limit or router.max_bucket_id
     local ret = {}
     -- Use one string memory for all unknown buckets.
     local available_rw = 'available_rw'
     local available_ro = 'available_ro'
     local unknown = 'unknown'
     local unreachable = 'unreachable'
-    -- Collect limit.
-    local first = math.max(1, offset + 1)
-    local last = math.min(offset + limit, router.total_bucket_count)
-    for bucket_id = first, last do
+    -- Clip the page before adding the base ID to keep the sum exact.
+    local page_offset = math.max(0, offset)
+    local last_offset = math.min(router.max_bucket_id - router.min_bucket_id,
+                                 offset + (limit - 1))
+    -- A numeric for loop can narrow bucket IDs or offsets to int32 on LuaJIT.
+    while page_offset <= last_offset do
+        local bucket_id = router.min_bucket_id + page_offset
         local rs = router.route_map[bucket_id]
         if rs then
             if rs.master and rs.master:is_connected() then
@@ -1610,6 +1615,7 @@ local function router_buckets_info(router, offset, limit)
         else
             ret[bucket_id] = {status = unknown}
         end
+        page_offset = page_offset + 1
     end
     return ret
 end

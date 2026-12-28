@@ -1619,7 +1619,7 @@ end
 
 --
 -- Create bucket range manually for initial bootstrap, tests or
--- emergency cases. Buckets id, id + 1, id + 2, ..., id + count
+-- emergency cases. Buckets id, id + 1, ..., id + (count - 1)
 -- are inserted.
 -- @param first_bucket_id Identifier of a first bucket in a range.
 -- @param count Bucket range length to insert. By default is 1.
@@ -1628,15 +1628,19 @@ local function bucket_force_create_impl(first_bucket_id, count)
     local _bucket = box.space._bucket
     box.begin()
     local limit = consts.BUCKET_CHUNK_SIZE
-    for i = first_bucket_id, first_bucket_id + count - 1 do
+    local bucket_id = first_bucket_id
+    -- Some LuaJIT builds narrow numeric for-loop bounds to 32 bits.
+    while count > 0 do
         -- Buckets are protected with on_replace trigger, which
         -- prohibits the creation of the ACTIVE buckets from nowhere,
         -- as this is done only for bootstrap and not during the normal
         -- work of vshard. So, as we don't want to disable the protection
         -- of the buckets for the whole replicaset for bootstrap, a bucket's
         -- status must go the following way: none -> RECEIVING -> ACTIVE.
-        _bucket:insert({i, BRECEIVING})
-        _bucket:replace({i, BACTIVE})
+        _bucket:insert({bucket_id, BRECEIVING})
+        _bucket:replace({bucket_id, BACTIVE})
+        bucket_id = bucket_id + 1
+        count = count - 1
         limit = limit - 1
         if limit == 0 then
             box.commit()
@@ -1654,6 +1658,11 @@ local function bucket_force_create(first_bucket_id, count)
         error('Usage: bucket_force_create(first_bucket_id, count)')
     end
     count = count or 1
+    if count > 0 and
+       (first_bucket_id < 0 or math.floor(first_bucket_id) ~= first_bucket_id or
+        count - 1 > consts.MAX_SAFE_BUCKET_ID - first_bucket_id) then
+        return nil, lerror.make('Invalid bucket ID range')
+    end
     local ok, err = pcall(bucket_force_create_impl, first_bucket_id, count)
     if not ok then
         box.rollback()

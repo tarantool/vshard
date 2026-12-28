@@ -392,3 +392,27 @@ g.test_identification_mode_uuid_as_key = function()
         'uuid option can be specified only when ' ..
         'identification_mode = "name_as_key"', vcfg.check, config)
 end
+
+g.test_bucket_id_range = function()
+    local cfg = {sharding = {}, bucket_count = 3}
+    local function bounds(min_id, max_id)
+        cfg.min_bucket_id = min_id
+        cfg.max_bucket_id = max_id
+        local checked = vcfg.check(cfg)
+        return {checked.min_bucket_id, checked.max_bucket_id}
+    end
+    t.assert_equals(bounds(), {1, 3})
+    t.assert_equals(bounds(2), {2, 3})
+    t.assert_equals(bounds(nil, 2), {1, 2})
+    t.assert_equals(bounds(100, 100), {100, 100})
+    local max = 2^53 - 1
+    t.assert_equals(bounds(max, max), {max, max})
+    t.assert_error(bounds, 4)
+    t.assert_error(bounds, 3, 2)
+    for _, invalid in ipairs({0, -1, 1.5, '1', 0 / 0, math.huge, 2^53}) do
+        t.assert_error(bounds, invalid, 3)
+        t.assert_error(bounds, 1, invalid)
+    end
+    cfg.bucket_count = 2^53
+    t.assert_error(bounds)
+end
