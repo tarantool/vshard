@@ -418,6 +418,28 @@ local function prepare_stateless_balancing_rs()
     return rs
 end
 
+test_group.test_balanced_calls_use_independent_cursors = function(g)
+    local _, rs = next(vreplicaset.buildall(global_cfg))
+    local timeout, err = rs:wait_connected_all(timeout_opts)
+    t.assert_equals(err, nil)
+    t.assert_not_equals(timeout, nil)
+    local stats = {callbro = {}, callbre = {}}
+    for _ = 1, 6 do
+        for _, name in ipairs({'callbro', 'callbre'}) do
+            local uuid, call_err = rs[name](rs, 'get_uuid', {}, timeout_opts)
+            t.assert_equals(call_err, nil)
+            stats[name][uuid] = (stats[name][uuid] or 0) + 1
+        end
+    end
+    local master = g.replica_1_a:instance_uuid()
+    local replica_b = g.replica_1_b:instance_uuid()
+    local replica_c = g.replica_1_c:instance_uuid()
+    t.assert_equals(stats.callbro, {
+        [master] = 2, [replica_b] = 2, [replica_c] = 2,
+    })
+    t.assert_equals(stats.callbre, {[replica_b] = 3, [replica_c] = 3})
+end
+
 test_group.test_stateless_balancing_callro = function(g)
     local rs = prepare_stateless_balancing_rs()
     -- replica_1_b is the prioritized one.
