@@ -1161,7 +1161,7 @@ local function recovery_step_by_type(type, limiter)
                 log.info(start_format, type)
                 limiter:log_error(err,
                     'Error during recovery of bucket %s on replicaset %s: %s',
-                    bucket_id, peer_id, json_encode(err))
+                    bucket_id, peer_id, err)
                 is_step_empty = false
             end
             goto continue
@@ -1177,7 +1177,7 @@ local function recovery_step_by_type(type, limiter)
                     log.info(start_format, type)
                     limiter:log_error(err,
                         'Error during searching in cluster for recovery of ' ..
-                        '%d bucket: %s', bucket_id, json_encode(err))
+                        '%d bucket: %s', bucket_id, err)
                     is_step_empty = false
                 end
                 goto continue
