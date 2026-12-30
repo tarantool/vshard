@@ -1,5 +1,4 @@
 local log = require('log')
-local luri = require('uri')
 local lfiber = require('fiber')
 local lmsgpack = require('msgpack')
 local netbox = require('net.box') -- for net.box:self()
@@ -284,6 +283,11 @@ else
     end
     if M.is_master_cond == nil then
         M.is_master_cond = lfiber.cond()
+    end
+    -- It could be nil when reloaded from an old vshard version,
+    -- but current vshard thinks that it's a table.
+    if M.errinj.ERRINJ_WORKER_PREPARE_WAKEUP_DELAY == nil then
+        M.errinj.ERRINJ_WORKER_PREPARE_WAKEUP_DELAY = {}
     end
 end
 
@@ -838,32 +842,6 @@ local function schema_install_triggers()
     M.bucket_on_truncate = bucket_on_truncate_f
 end
 
-local function schema_install_on_commit_xc()
-    schema_install_triggers()
-    local _schema = box.space._schema
-    _schema:on_replace(nil, M.schema_on_replace)
-    M.schema_on_replace = nil
-    -- Drop the caches which might have been created while the
-    -- schema was being replicated.
-    bucket_generation_increment()
-end
-
-local function schema_install_on_commit()
-    -- An exception escaping an on_commit trigger would panic the instance.
-    local ok, err = pcall(schema_install_on_commit_xc)
-    if not ok then
-        log.error('Could not install schema triggers after commit: %s', err)
-    end
-end
-
-local function schema_install_on_replace(_, new)
-    -- Wait for the entire schema to commit. Lua triggers survive rollback
-    -- and could otherwise remain on a space reusing the aborted _bucket ID.
-    if new ~= nil and new[1] == 'vshard_version' then
-        box.on_commit(schema_install_on_commit)
-    end
-end
-
 --
 -- Install the triggers later when there is an actual schema to install them on.
 -- On replicas it might happen that they are vshard-configured earlier than the
@@ -881,45 +859,35 @@ local function schema_install_triggers_delayed()
             log.warn('Could not drop trigger from _schema: %s', err)
         end
     end
-    _schema:on_replace(schema_install_on_replace)
-    M.schema_on_replace = schema_install_on_replace
-end
 
-local function schema_upgrade_master()
-    local uri = luri.parse(M.this_replica.uri)
-    lschema.upgrade(lschema.latest_version, uri.login, uri.password)
-    schema_install_triggers()
-end
-
-local function schema_upgrade_replica()
-    local version = lschema.current_version()
-    -- Replica can't do upgrade - it is read-only. And it
-    -- shouldn't anyway - that would conflict with master doing
-    -- the same. So the upgrade is either non-critical, and the
-    -- replica can work with the new code but old schema. Or it
-    -- it is critical, and need to wait the schema upgrade from
-    -- the master.
-    -- Or it may happen, that the upgrade just is not possible.
-    -- For example, when an auto-upgrade tries to change a too old
-    -- schema to the newest, skipping some intermediate versions.
-    -- For example, from 1.2.3.4 to 1.7.8.9, when it is assumed
-    -- that a safe upgrade should go 1.2.3.4 -> 1.2.4.1 ->
-    -- 1.3.1.1 and so on step by step.
-    if version ~= lschema.latest_version then
-        log.info('Replica\' vshard schema version is not latest - current '..
-                 '%s vs latest %s, but the replica still can work', version,
-                 lschema.latest_version)
-    end
-    if box.space._bucket then
+    local function on_commit_xc()
         schema_install_triggers()
-    else
-        schema_install_triggers_delayed()
+        _schema:on_replace(nil, M.schema_on_replace)
+        M.schema_on_replace = nil
+        -- Drop the caches which might have been created while the
+        -- schema was being replicated.
+        bucket_generation_increment()
     end
-    -- In future for hard changes the replica may be suspended
-    -- until its schema is synced with master. Or it may
-    -- reject to upgrade in case of incompatible changes. Now
-    -- there are too few versions so as such problems could
-    -- appear.
+
+    local function on_commit()
+        -- An exception escaping an on_commit trigger would panic the instance.
+        local ok, err = pcall(on_commit_xc)
+        if not ok then
+            log.error('Could not install schema triggers after commit: %s',
+                      err)
+        end
+    end
+
+    local function on_replace(_, new)
+        -- Wait for the entire schema to commit. Lua triggers survive rollback
+        -- and could otherwise remain on a space reusing the aborted _bucket ID.
+        if new ~= nil and new[1] == 'vshard_version' then
+            box.on_commit(on_commit)
+        end
+    end
+
+    _schema:on_replace(on_replace)
+    M.schema_on_replace = on_replace
 end
 
 local function this_is_master()
@@ -3748,7 +3716,11 @@ service_call_api = setmetatable({
 end})
 
 local function service_call(service_name, ...)
-    return service_call_api[service_name](...)
+    local service = service_call_api[service_name]
+    if service == nil then
+        box.error(box.error.UNSUPPORTED, 'vshard.storage._call', service_name)
+    end
+    return service(...)
 end
 
 --------------------------------------------------------------------------------
@@ -3915,7 +3887,8 @@ local function master_auto_synchronize()
         return
     end
     if is_master then
-        schema_upgrade_master()
+        lschema.upgrade_master(M.this_replica.uri)
+        schema_install_triggers()
         -- Schema preparation can yield while the instance becomes read-only.
         if box.info.ro then
             return
@@ -4265,9 +4238,15 @@ local function storage_cfg_xc(cfgctx)
     storage_cfg_services_update()
 
     if this_is_master() then
-        schema_upgrade_master()
+        lschema.upgrade_master(M.this_replica.uri)
+        schema_install_triggers()
     else
-        schema_upgrade_replica()
+        lschema.upgrade_replica()
+        if box.space._bucket then
+            schema_install_triggers()
+        else
+            schema_install_triggers_delayed()
+        end
     end
 
     M.is_configured = true
@@ -4633,10 +4612,27 @@ end
 -- attributes.
 --
 
+local reloadable_fiber_functions = {
+    recovery_f = recovery_f,
+    rebalancer_f = rebalancer_f,
+    gc_bucket_f = gc_bucket_f,
+    instance_watch_f = instance_watch_f,
+    master_sync_f = master_sync_f,
+}
+
 if not rawget(_G, MODULE_INTERNALS) then
     rawset(_G, MODULE_INTERNALS, M)
 else
     reload_evolution.upgrade(M)
+    -- Reconfiguration may start services before the regular function
+    -- assignments at module end. Publish callbacks absent from the old
+    -- module, but keep existing callbacks unchanged until the reload
+    -- succeeds.
+    for name, func in pairs(reloadable_fiber_functions) do
+        if M[name] == nil then
+            M[name] = func
+        end
+    end
     if M.current_cfg then
         storage_cfg(M.current_cfg, M.this_replica.id or M.this_replica.uuid,
                     true)
@@ -4648,11 +4644,9 @@ else
     util.module_unload_functions(M)
 end
 
-M.recovery_f = recovery_f
-M.rebalancer_f = rebalancer_f
-M.gc_bucket_f = gc_bucket_f
-M.instance_watch_f = instance_watch_f
-M.master_sync_f = master_sync_f
+for name, func in pairs(reloadable_fiber_functions) do
+    M[name] = func
+end
 
 M.api_call_cache = storage_api_call_unsafe
 

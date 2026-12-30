@@ -1,5 +1,6 @@
 local llog = require('log')
 local lfiber = require('fiber')
+local luri = require('uri')
 local lutil = require('vshard.util')
 local lvexports = require('vshard.storage.exports')
 
@@ -238,6 +239,37 @@ local function schema_upgrade(target_version, username, password)
                            target_version, username, password)
 end
 
+local function schema_upgrade_master(uri)
+    local parsed = luri.parse(uri)
+    M.upgrade(M.latest_version, parsed.login, parsed.password)
+end
+
+local function schema_upgrade_replica()
+    local version = M.current_version()
+    -- Replica can't do upgrade - it is read-only. And it
+    -- shouldn't anyway - that would conflict with master doing
+    -- the same. So the upgrade is either non-critical, and the
+    -- replica can work with the new code but old schema. Or it
+    -- is critical, and need to wait the schema upgrade from
+    -- the master.
+    -- Or it may happen, that the upgrade just is not possible.
+    -- For example, when an auto-upgrade tries to change a too old
+    -- schema to the newest, skipping some intermediate versions.
+    -- For example, from 1.2.3.4 to 1.7.8.9, when it is assumed
+    -- that a safe upgrade should go 1.2.3.4 -> 1.2.4.1 ->
+    -- 1.3.1.1 and so on step by step.
+    if version ~= M.latest_version then
+        llog.info('Replica\' vshard schema version is not latest - current '..
+                  '%s vs latest %s, but the replica still can work', version,
+                  M.latest_version)
+    end
+    -- In future for hard changes the replica may be suspended
+    -- until its schema is synced with master. Or it may
+    -- reject to upgrade in case of incompatible changes. Now
+    -- there are too few versions so as such problems could
+    -- appear.
+end
+
 --
 -- Find spaces with index having the specified (in cfg) name. The function
 -- result is cached using `schema_version`.
@@ -279,6 +311,8 @@ M.current_version = schema_current_version
 M.find_sharded_spaces = find_sharded_spaces
 M.latest_version = schema_latest_version
 M.upgrade = schema_upgrade
+M.upgrade_master = schema_upgrade_master
+M.upgrade_replica = schema_upgrade_replica
 M.upgrade_handlers = schema_upgrade_handlers
 M.version_make = schema_version_make
 M.bootstrap_first_version = schema_init_0_1_15_0

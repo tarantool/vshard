@@ -737,13 +737,26 @@ local function replica_detach_conn(replica)
         -- The connection now has nothing to do with the replica
         -- object. In particular, it shall not touch up and down
         -- ts.
-        c:on_connect(nil, c.on_connect_ref)
-        c.on_connect_ref = nil
-        c:on_disconnect(nil, c.on_disconnect_ref)
-        c.on_disconnect_ref = nil
+        if c.on_connect_ref then
+            c:on_connect(nil, c.on_connect_ref)
+            c.on_connect_ref = nil
+            c:on_disconnect(nil, c.on_disconnect_ref)
+            c.on_disconnect_ref = nil
+        else
+            -- Before 0.1.11 vshard didn't save trigger references.
+            -- Users aren't expected to install their own triggers
+            -- on internal vshard connections, so drop them all.
+            for _, trigger in ipairs(c:on_connect()) do
+                c:on_connect(nil, trigger)
+            end
+            for _, trigger in ipairs(c:on_disconnect()) do
+                c:on_disconnect(nil, trigger)
+            end
+        end
         -- Detach looks like disconnect for an observer.
         netbox_on_disconnect(c)
         c.replica = nil
+        c.replicaset = nil
         replica.conn = nil
     end
 end
@@ -1087,6 +1100,36 @@ local function replicaset_tostring(is_outdated)
     end
 end
 
+local function replica_rebind_conn(replica, old_replica)
+    if replica.fetch_schema ~= old_replica.fetch_schema then
+        return
+    end
+    local conn = old_replica.conn
+    if conn == nil then
+        replica.activity_ts = old_replica.activity_ts
+        return
+    end
+    -- Older connections may lack the references needed to
+    -- replace their triggers. Leave those connections to detach.
+    if not conn.on_connect_ref then
+        return
+    end
+
+    old_replica.conn = nil
+    replica.conn = conn
+    replica.activity_ts = old_replica.activity_ts
+    conn.replica = replica
+
+    if conn.on_connect_ref ~= netbox_on_connect then
+        conn:on_connect(netbox_on_connect, conn.on_connect_ref)
+        conn.on_connect_ref = netbox_on_connect
+    end
+    if conn.on_disconnect_ref ~= netbox_on_disconnect then
+        conn:on_disconnect(netbox_on_disconnect, conn.on_disconnect_ref)
+        conn.on_disconnect_ref = netbox_on_disconnect
+    end
+end
+
 --
 -- Copy netbox connections from old replica objects to new ones
 -- and outdate old objects.
@@ -1108,15 +1151,7 @@ local function rebind_replicasets(replicasets, old_replicasets)
                 replica.net_sequential_ok = old_replica.net_sequential_ok
                 replica.net_sequential_fail = old_replica.net_sequential_fail
 
-                if replica.fetch_schema == old_replica.fetch_schema then
-                    local conn = old_replica.conn
-                    old_replica.conn = nil
-                    replica.conn = conn
-                    replica.activity_ts = old_replica.activity_ts
-                    if conn then
-                        conn.replica = replica
-                    end
-                end
+                replica_rebind_conn(replica, old_replica)
             end
         end
         if old_replicaset then
